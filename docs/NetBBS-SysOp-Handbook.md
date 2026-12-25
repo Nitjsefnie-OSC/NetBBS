@@ -18,8 +18,10 @@ basic familiarity with your server's command line, but no Python programming.
 - [Content and Communities](#content-and-communities)
 - [Door games](#door-games)
 - [NetBBS Link](#netbbs-link)
+- [Chat bot policy](#chat-bot-policy)
 - [MRC chat bridge](#mrc-chat-bridge)
 - [FTN networks (FidoNet, fsxNet)](#ftn-networks-fidonet-fsxnet)
+- [QWKnet networks (DOVE-Net)](#qwknet-networks-dove-net)
 - [Daily operation](#daily-operation)
 - [State, backup, and recovery](#state-backup-and-recovery)
 - [Upgrading and removing NetBBS](#upgrading-and-removing-netbbs)
@@ -71,11 +73,17 @@ Check the version with `python3 --version`: it must say 3.11 or newer.
   ```
 
 - **NetBSD:** use pkgsrc packages such as `python312` and `py312-pip`. A
-  typical pkgin package set is:
+  typical pkgin package set, installed as root, is:
 
   ```sh
-  pkgin install python312 py312-pip rust openssl libffi pkgconf
+  pkgin install python312 py312-pip rust openssl libffi pkgconf sudo
   ```
+
+  A clean NetBSD has neither `pkgin` nor `sudo`. The installer sets up `pkgin`
+  if you choose **Enable installation of binary packages**; you can also run
+  `sysinst` later as root and choose it there. `sudo` needs a rule for your
+  account (`visudo`). Without `sudo`, run the commands below as root, and those
+  that start with `sudo -u netbbs` as `su - netbbs -c "…"`.
 
 <details>
 <summary>Why NetBSD needs Rust and a C compiler</summary>
@@ -83,6 +91,9 @@ Check the version with `python3 --version`: it must say 3.11 or newer.
 The SSH extra uses AsyncSSH and `cryptography`; a source build on NetBSD also
 needs Rust, a C compiler, Python headers, OpenSSL, libffi, and pkgconf.
 Install NetBSD's `comp` set if the C compiler is missing.
+
+Expect the build to take a while: about 40 minutes on six virtual CPUs in
+December 2026.
 
 Build requirements can change with dependency releases; use the
 [cryptography installation requirements](https://cryptography.io/en/latest/installation/)
@@ -254,7 +265,7 @@ sudo -u netbbs /var/lib/netbbs/.venv/bin/python -m netbbs.admin --db /var/lib/ne
 ```
 
 The interactive admin console asks for the first account and its password
-and/or public key. Use this supported bootstrap tool; `create_test_user.py`
+(at least eight characters) and/or public key. Use this supported bootstrap tool; `create_test_user.py`
 is a development helper. SysOp accounts have level **255**.
 
 > [!IMPORTANT]
@@ -321,6 +332,34 @@ using the installed interpreter for all supported switches.
 > A TOML file is read only when supplied with `--config`; placing
 > `netbbs.toml` in the working directory is not enough.
 
+#### Mistakes in the TOML file
+
+NetBBS does not guess what a mistake was meant to be. It refuses to start, and
+its log lists every wrong setting at once with its section, the value it found
+and what belongs there:
+
+```
+configuration error: [database] paht = "/var/lib/netbbs/netbbs.db" is an unknown setting; did you mean path?; [telnet] enabled must be true or false, without quotes, got "false"
+```
+
+This holds for every section:
+
+- **Unknown names are refused,** both sections and settings.
+- **Numbers, `true` and `false` stand without quotes.** Texts, such as paths,
+  addresses and names, stand in quotes.
+- **Whole numbers stay whole:** a port or a count takes `8080`, not `8080.0`.
+- **Secrets are not repeated:** the message says `(value not shown)` for
+  `admin_token` and anything that looks like a password.
+
+To check a file without starting the node, use the installed interpreter:
+
+```sh
+sudo -u netbbs /var/lib/netbbs/.venv/bin/python -c "from netbbs.net.nodeconfig import load_config; load_config(['--config', '/etc/netbbs/netbbs.toml'])"
+```
+
+It prints nothing when the file is fine. Otherwise the last line says what to
+correct.
+
 #### Operating limits from the console
 
 **Settings ▸ Operating limits** holds the carry caps, peering, Link limits,
@@ -330,6 +369,40 @@ real-time relay bounds, login throttle and shutdown delays, grouped.
 - A key your TOML file or a command-line option sets still wins: the screen
   shows it as *set in config* and does not let you change it there. Remove it
   from the TOML file to manage it from the console.
+
+<kbd>A</kbd> **Apply capacity preset** sets the Link groups (carry caps,
+peering, Link limits and real-time relay) for the size of node you run:
+
+| Setting | Small | Default | Hub |
+| --- | --- | --- | --- |
+| Carried boards / channels / file areas | 50 each | built-in | 2,000 each |
+| Peers remembered | 200 | built-in | 5,000 |
+| Relay for others | — | built-in | on |
+| Relay clients | — | built-in | 100 |
+| Files per carried area | 1,000 | built-in | 20,000 |
+| Request burst / per minute | — | built-in | 60 / 180 |
+| Diagnostics kept (days / entries) | 14 / 2,000 | built-in | 90 / 20,000 |
+| Live bridges / pending rendezvous | — | built-in | 32 / 128 |
+| Relay bytes per second | — | built-in | 262,144 |
+
+"—" leaves the value as it is. **Default** forgets the values saved on this
+screen, so the built-in defaults apply, including any later change to them.
+
+1. Pick a tier. The preview lists each value it would change as
+   `before → after`, and under **Not changed** each key your config file or
+   command line sets.
+2. Read the warnings. Hub's say that higher caps let other nodes fill your
+   storage and that relaying spends bandwidth on nodes you do not know.
+3. Press <kbd>A</kbd> **Apply**, or <kbd>B</kbd> **Back** to write nothing.
+   The values apply at the next start, and one audit entry lists them all.
+
+> [!NOTE]
+> A preset cannot make an outgoing-only node a full peer, so on one Hub's
+> relay settings do nothing. The preview shows the TOML still to set; see
+> [Run as a full peer](#run-as-a-full-peer).
+
+The login throttle, shutdown delays, seeds and sync interval are not part of
+any tier.
 
 #### Settings kept out of the console
 
@@ -362,8 +435,9 @@ managed-DNS admin token.
 | **Shutdown delay** | 60 seconds by default: **Settings ▸ Operating limits**, or `[shutdown] graceful_delay_seconds` |
 
 > [!IMPORTANT]
-> **Manual, on the host.** Download the service example from the same
-> release's source tree. Examples are not installed by the wheel. Adjust paths
+> **Manual, on the host.** Take the service example from the release's **Source
+> code** archive on GitHub, or from its tag. The wheel and the
+> `netbbs-VERSION.tar.gz` file beside it don't contain `examples/`. Adjust paths
 > and account names before installing it;
 > [examples/README.md](../examples/README.md) describes both files.
 
@@ -809,6 +883,28 @@ The account screen shows **Auto promotion: on**, **off (level set by hand)**,
 or **on, but skipped** with the reason (a pending account, for example).
 <kbd>U</kbd> **Use promotion rules** turns it on or off.
 
+#### Start with a ladder
+
+<kbd>A</kbd> **Apply levels ladder** under **Users ▸ Levels (LAST)** sets up
+the club plan above in one step:
+
+- level 0 is named **New** and level 10 **Member**;
+- a rule raises accounts from 0 to 10 after 24 hours and 2 logins;
+- the Mail level and the Oneliner level become 10.
+
+It replaces only those: a name you gave level 0 or 10, or your rule from
+level 0, shows in the preview as `before → after`, and every other name and
+rule stays. A name another level already has is listed under **Not changed**.
+
+> [!WARNING]
+> Accounts at level 0 lose mail and the oneliner wall until the rule raises
+> them at a later login. The preview counts the level-0 accounts the rule never
+> raises (level set by hand, staff, pending, disabled, the guest account):
+> raise those by hand if they should keep mail.
+
+Press <kbd>A</kbd> **Apply** to write it all at once, with one audit entry.
+It applies straight away.
+
 #### See what every level opens (LAST)
 
 The Level Admin SysOp Tool, **Users ▸ Levels (LAST)**, lists each level that
@@ -951,6 +1047,10 @@ access. Deleting one, under **Users ▸ Delete user**, is permanent and
 requires the account's exact name. Existing
 content retains its recorded author label.
 
+If the caller is online, they read that you disabled, blocked or deleted the
+account, and are disconnected. Logging in to a disabled or deleted account
+later only says "Login failed".
+
 Mail and a disabled or pending account:
 
 - A disabled account, and a signup still awaiting approval, receive no mail.
@@ -961,6 +1061,13 @@ Mail and a disabled or pending account:
 - Deleting an account removes its own mail, but letters it sent or received
   stay in the other person's Sent or Inbox. Their Sent shows the deleted
   recipient as, for example, `bob (deleted account)`.
+
+When you delete a SysOp or moderator, what they placed on others stays:
+
+- Login blocks, channel bans and mutes, channel memberships and moderator
+  grants stay in force. The console shows who placed a block, ban or mute as,
+  for example, `kim (deleted)`. Lift or revoke one as usual.
+- Channel invitations the account sent are withdrawn.
 
 > [!CAUTION]
 > Once your node has run NetBBS Link, deleting an account also **retires its
@@ -1033,6 +1140,20 @@ reconnecting. This also applies to a change made with
   included, and back to the main menu with a line naming their new level.
   Text they were composing is kept as a draft.
 
+The same goes for the settings of a message board, file area or chat channel
+while callers are inside, and for its Community's defaults:
+
+- Someone who may no longer be there is put out at once and told why. Raising
+  the read level or the minimum age does this. So do making a channel
+  members-only, revoking a grant or a verification, and closing or deleting
+  the place. Text they were composing is kept as a draft.
+- Someone who may only no longer post or upload stays and reads on.
+- Moderation you switch on holds the next post or upload, including one being
+  written or sent at that moment.
+
+These changes, made with `python -m netbbs.admin` while the node runs, take
+effect at the caller's next key or chat line instead.
+
 > [!TIP]
 > When access looks wrong, inspect both the account and the resource's
 > effective settings, including Community defaults. Access can also depend on
@@ -1104,7 +1225,7 @@ account or another staff member's, but only to look.
 - Whoever can approve accounts, you included, is told on the main menu when
   signups are waiting ("2 accounts awaiting approval").
 - A moderator who may approve posts or uploads anywhere sees
-  **Moderation (n)** on the main menu, with how many wait. It opens one queue
+  **Approvals (n)** (<kbd>A</kbd>) on the main menu, with how many wait. It opens one queue
   across every board and file area their grants cover.
 
 > [!TIP]
@@ -1196,6 +1317,33 @@ a separate trust you give on its own. Applying the preset reminds you of it.
 
 Callers enter the birthdate you verify in **Your profile ▸ Name & details**.
 
+#### Record a verification
+
+1. Press <kbd>V</kbd> **Verify** on the main menu and pick the account.
+   The screen shows what the caller says about themselves (birthdate, with
+   the age it gives, and display name) and who verified what, and when.
+2. Type `01` for **Verified birthdate** or `02` for **Verified real name**,
+   or choose one with the arrow keys and <kbd>Enter</kbd>. The value is
+   edited where it stands, opened on what is on record:
+   <kbd>Enter</kbd> takes it, <kbd>Esc</kbd> leaves it as it was. The
+   birthdate is `YYYY-MM-DD`, shown with the age it gives, and a date in the
+   future is refused.
+3. Press <kbd>S</kbd> **Save**. NetBBS says what it records, what it
+   replaces and, if the caller shared the old value over Link, that their
+   sharing is switched off until they share the new one. Answer
+   <kbd>Y</kbd> to record it. Both values are recorded together, each with
+   its own **History** entry.
+
+> [!NOTE]
+> Nothing is recorded before you answer <kbd>Y</kbd>. If you answer
+> <kbd>N</kbd>, your changes stay on the screen. <kbd>B</kbd> **Back** asks
+> before it discards them. If someone else verified or revoked the same value
+> while you were typing, **Save** refuses, and the screen shows what is
+> stored now.
+
+Emptying a verified value does not withdraw it. Use <kbd>R</kbd> **Revoke**
+(below) for that.
+
 #### Require a verified name
 
 A resource's name requirement cycles through:
@@ -1207,7 +1355,15 @@ A resource's name requirement cycles through:
 | Verified and displayed | Verification is required and the attested name is shown alongside contributions in that resource |
 
 A verified name does not replace the account's chosen display name. Tell
-callers about disclosure before requiring it. Age and name verification are
+callers about disclosure before requiring it.
+
+Each post, upload and chat line keeps the name it was shown under when it was
+written. Verifying someone does not add their real name to what they wrote
+before, and replacing or revoking a verification, or a new display name, does
+not change what they wrote after. An edit, yours included, keeps the post's
+original name; to take a real name down, remove the post. Turning **Verified
+and displayed** off hides the names; turning it on shows names only on what is
+written from then on. Age and name verification are
 separate; review the available attributes and expiry on the attestation
 screen.
 
@@ -1246,7 +1402,7 @@ records it.
 - Anything that asks for a verified age or name refuses the caller again (a
   SysOp excepted).
 - Anyone allowed to verify can also revoke, from <kbd>R</kbd> **Revoke** on
-  the main menu's **Verify** screen.
+  the main menu's **Verify** screen, offered while nothing there is unsaved.
 - A verification the caller shared over Link is withdrawn there at the next
   sync.
 
@@ -1329,6 +1485,37 @@ ordinary copy of its own:
 > [!TIP]
 > Inspect effective gates on child resources before changing a Community's
 > shared default.
+
+#### Make a members-only chat channel
+
+1. Open **Content ▸ Chat channels**, press <kbd>C</kbd> **Create** or choose
+   the channel, set **Members-only** to yes and save.
+2. If nobody is on the channel's member list, the list opens and says so. You
+   can open it at any time with <kbd>E</kbd> **Entry list** on the channel's
+   screen.
+3. Press <kbd>A</kbd> **Add a member** and choose the account. Repeat for
+   everyone the channel is for.
+
+The list shows each member, who added them and when, and below them the
+people who were invited and have not come in yet. Choose a row to take that
+person off the list or to withdraw the invitation. Someone who is in the
+channel at that moment is put out at once.
+
+These chat commands do the same from inside the channel, for you and for
+moderators who may manage its members:
+
+| Type | What it does |
+| --- | --- |
+| `/members` | Shows the member list |
+| `/grantaccess name` | Puts someone on the list |
+| `/revokeaccess name` | Takes someone off it and puts them out of the channel |
+| `/invite name` | Invites someone; they are put on the list when they enter |
+| `/uninvite name` | Withdraws an invitation |
+
+> [!NOTE]
+> You, and moderators who may manage its members, can enter a members-only
+> channel without being on its list. Everyone inside sees you come in, as
+> they would anyone else.
 
 #### Schedule announcements in chat
 
@@ -1448,9 +1635,14 @@ The minimum age and verified-name requirements still apply.
 
 ### Register a bundled game
 
-Open **Content ▸ Doors ▸ Gallery** to register Retro Trivia, Voidrunner, or
-War Dialer. Gallery entries fill a draft with the installed interpreter and
+Open **Content ▸ Doors ▸ Gallery** to register Retro Trivia, Voidrunner,
+War Dialer, or Lunar Lander. Lunar Lander needs a terminal of at least 80x24;
+it pauses the flight on anything smaller until the caller enlarges it. Gallery entries fill a draft with the installed interpreter and
 sensible defaults; review and <kbd>S</kbd> **Save**.
+
+The games release on their own schedule. To run a newer release of one before
+NetBBS bundles it, follow the door guide's
+[Running a newer game release](NetBBS-door-guide.md#running-a-newer-game-release).
 
 ### Set up any other door
 
@@ -1538,8 +1730,8 @@ allowlist and posting limit.
 
 ### Announce door game results
 
-A door can report ranks, top achievements, season medals, captures and perfect
-rounds, and a top-ten table, for a chat bot to announce and for `!top <door>`.
+A door can report ranks, top achievements, season medals, captures, perfect
+rounds and the start of a new season, and a top-ten table, for a chat bot to announce and for `!top <door>`.
 
 1. Open the door's <kbd>O</kbd> **Outbound** screen and switch the hook on.
 2. <kbd>E</kbd> **Events on**. <kbd>G</kbd> **Game events per hour** sets its
@@ -1575,9 +1767,9 @@ it does not make that sender trustworthy.
 > presence, and live relay are implemented. Federation remains private and
 > experimental pending [public-readiness validation](NetBBS-phase4-readiness.md)
 > and independently operated dogfood. Independent implementation
-> compatibility is not yet established. Link Communities are available;
-> cross-node `/dm` invitation chats are not. Cross-node `/msg` and
-> `/private` do work when a live path exists.
+> compatibility is not yet established. Link Communities are available.
+> `/msg`, `/private` and `/dm` reach someone on a linked BBS while a live
+> path to it exists.
 
 In this chapter: [Join and share](#join-and-share) ·
 [Link mail](#link-mail) · [Behind an HTTP proxy](#behind-an-http-proxy) ·
@@ -1980,9 +2172,12 @@ or blocked, which sends yours nothing. So:
 - A relay keeps a letter well past those 14 days, so a recipient that is only
   slow to collect still answers in time.
 
-In the **Operations ▸ Outbox**, <kbd>R</kbd> **Replay now** on an expired
-delivery puts it back to pending, with its full retry schedule again. When the
-recipient is gone for good, <kbd>D</kbd> **Delete** it there instead: the work
+In the **Operations ▸ Outbox**, <kbd>C</kbd> **Cancel** on a delivery still
+retrying gives up on it at once: its letter expires, and its sender is told
+you stopped trying to send it. A delivery that gave up or was cancelled stays
+in the Outbox's list. <kbd>R</kbd> **Replay now** puts it back to pending,
+with its full retry schedule again, and its letter is pending again too. When
+the recipient is gone for good, <kbd>D</kbd> **Delete** it instead: the work
 item goes, the letter stays expired, and Link stops reporting it as needing
 attention.
 
@@ -2180,8 +2375,10 @@ forged identity.
 Under **Settings ▸ Policy trust**, inspect a subject's effective state and
 history before applying an override.
 
-- Domains, anchors, and reporters determine whose signals count; multiple
+- Domains and reporters determine whose signals and vouches count; multiple
   identities from one trust domain do not become independent votes.
+- A reporter's signals count only within its scopes, and only once it is
+  established here.
 - Quarantine restricts exchange; it does not erase previously accepted
   content.
 - A sole-authority exception deliberately weakens the usual multi-source
@@ -2704,6 +2901,31 @@ What callers and you see:
   cost, the busiest callers and which limits callers reached.
 - Prompt logging is off by default.
 
+#### Budget presets
+
+<kbd>A</kbd> **Apply budget preset**, beside **Model settings**, sets the
+eight limits at once:
+
+| Field | Frugal | Normal | Generous |
+| --- | --- | --- | --- |
+| Node daily token budget | 25,000 | 100,000 | 1,000,000 |
+| Node monthly token budget | 250,000 | 1,000,000 | 20,000,000 |
+| Requests per caller per day | 5 | 20 | 100 |
+| Caller cooldown (seconds) | 60 | 10 | 5 |
+| Model requests per channel/minute | 1 | 2 | 6 |
+| Maximum output tokens | 128 | 256 | 512 |
+| Maximum reply characters | 300 | 400 | 500 |
+| Prior exchange lines | 2 | 6 | 10 |
+
+Normal is the default. The preview lists only what would change; press
+<kbd>A</kbd> **Apply** to save it, and it applies from the next request. A
+preset never changes prices, money budgets, the provider, the key, the system
+prompt, prompt logging, guest access, or whether model conversation is on.
+
+> [!WARNING]
+> When a tier raises the token budgets and no money budget is set, the preview
+> warns you: with a paid provider, only the token counts then cap the bill.
+
 ## MRC chat bridge
 
 | At a glance | |
@@ -2727,6 +2949,16 @@ What callers and you see:
    through the Multi Relay Chat picker. Set its access gates, room cap,
    retention, and blocklist. Adopt a room to retain it, or retire it
    deliberately.
+
+> [!NOTE]
+> The open-room gates (minimum level, minimum age and name requirement) are
+> copied onto a room when a caller opens it. Changing them affects only rooms
+> opened afterwards; edit an open room's gates on its own channel screen. The
+> cap is checked only when a room opens, so lowering it closes nothing.
+> Retention and the blocklist apply to every open room as soon as you save:
+> a newly blocked room stops admitting callers, though anyone already in it
+> stays. Switching **Open rooms** off stops new rooms opening; rooms opened
+> earlier stay until they retire.
 
 ### What MRC sees
 
@@ -2768,18 +3000,25 @@ remote hub.
 | --- | --- |
 | **Set up under** | **Settings ▸ Echomail & netmail (FTN)** |
 | **Watch under** | **Node ▸ Echomail & netmail (FTN)** |
-| **From the shell** | `python -m netbbs.admin ftn-import-nodelist` |
+| **From the shell** | `python -m netbbs.admin ftn-import-nodelist`, `python -m netbbs.admin ftn-listen` |
 | **Decide first** | Which network to join; fsxNet is the usual first network for a new BBS |
 
 NetBBS can join FidoNet or an FTN othernet, such as fsxNet, as an ordinary FTN
-node. Echomail arrives on boards and netmail in Mail.
+node. Echomail arrives on boards, file echoes in file areas, and netmail in
+Mail.
 
 > [!IMPORTANT]
-> It is a gateway, not NetBBS Link. An FTN board is never also a Linked
-> board, and nothing that arrives over FTN is trust-evaluated.
+> It is a gateway, not NetBBS Link. An FTN board or file area is never also
+> Linked, and nothing that arrives over FTN is trust-evaluated.
 
-In this chapter: [Join a network](#join-a-network) · [Netmail](#netmail) ·
-[Held packets and status](#held-packets-and-status) ·
+In this chapter: [Join a network](#join-a-network) ·
+[AreaFix and FileFix](#areafix-and-filefix) ·
+[Join echoes from the hub's list](#join-echoes-from-the-hubs-list) ·
+[File echoes](#file-echoes) · [Netmail](#netmail) ·
+[Mail bundles](#mail-bundles) ·
+[Held items and status](#held-items-and-status) ·
+[Unknown echoes](#unknown-echoes) · [IPv6 and TLS](#ipv6-and-tls) ·
+[Points and downlinks](#points-and-downlinks) ·
 [Not supported](#not-supported)
 
 ### Join a network
@@ -2789,20 +3028,48 @@ In this chapter: [Join a network](#join-a-network) · [Netmail](#netmail) ·
    gives you an address such as `21:1/199`, a hub, and one password for both
    BinkP and AreaFix.
 2. Under **Settings ▸ Echomail & netmail (FTN)**, press
-   <kbd>C</kbd> **Create**.
-   - A new network starts as fsxNet's main hub. Enter **Our address** and the
-     passwords, then set **Enabled**.
+   <kbd>C</kbd> **Create**, and pick the network to start from by its number
+   (see [Network templates](#network-templates) below).
+   - The template fills the new draft only; nothing is stored before
+     <kbd>S</kbd> **Save**, and every value stays editable.
+   - Enter **Our address** and the passwords, and whatever the template
+     left empty, then set **Enabled**.
    - **Answer calls** lets the hub, and other nodes, call this BBS on the
      **Answer port** (24554 by default), which must be reachable from the
      internet.
-   - Without it, the BBS only calls out, once every **Poll every** interval.
+   - Without it, the BBS only calls out: once every **Poll every** interval,
+     and within five minutes when mail waits for the hub.
 3. On each board that should carry an echo, use <kbd>E</kbd> **Echo (FTN)**
    on the board's screen and enter the echo's tag, such as `FSX_GEN`. Each
    echo goes to one board, and a Linked board can't carry one.
 4. Ask the hub to send those echoes. Under
    **Node ▸ Echomail & netmail (FTN)**, press <kbd>A</kbd> **AreaFix** and
    enter `+FSX_GEN`, or `%LIST` to see what the hub carries. The hub's answer
-   arrives in your Mail.
+   arrives in your Mail. To join many echoes at once, import the hub's echo
+   list instead (see [Join echoes from the hub's list](#join-echoes-from-the-hubs-list)).
+
+#### Network templates
+
+<kbd>C</kbd> **Create** first asks which network the new one starts from.
+Each template fills only the network's public facts, taken from its own
+infopack; a value the infopack does not confirm is left empty.
+
+| Template | Fills | You still enter |
+| --- | --- | --- |
+| fsxNet | Name `fsxNet`, domain `fsxnet`, uplink `21:1/100` at `net1.fsxnet.nz` | Our address, the passwords; the nodelist echo and list name if you want lists imported |
+| nixNet | Name `nixNet`, domain `nixnet`, nodelist echo `NIX_LIST`, robots AreaFix and FileFix | Our address (zone 86), your regional hub's address and host, the passwords, and **List name** from the nixNet infopack |
+| FidoNet | Name `FidoNet`, domain `fidonet`, nodelist names `NODELIST` and `NODEDIFF` | Our address and the uplink your Net coordinator assigns, its host, the passwords, and **Nodelist echo** if your zone sends the list in one |
+| Blank | Nothing | Every value, from the network's infopack |
+
+- nixNet and FidoNet fill no uplink: nixNet assigns each node a regional
+  hub, and FidoNet's Net coordinators assign uplinks.
+- No template fills a password, the TLS pin, a certificate or key path,
+  **Our address**, or the answer host and ports.
+- None switches on **Enabled**, **Answer calls**, **Answer requests** (file
+  requests) or **Held mail, no password**, and none sets **Who may ask** to
+  anyone: it stays at secure links only.
+- A nodelist echo needs its list's name: nixNet's draft refuses to save until
+  you enter **List name**, or empty **Nodelist echo** to import lists by hand.
 
 #### How echomail behaves
 
@@ -2812,6 +3079,23 @@ In this chapter: [Join a network](#join-a-network) · [Netmail](#netmail) ·
 - Edits and deletions stay on this BBS, because FTN has no way to carry them.
 - Posts go out under the author's username, except on a real-name echo
   (below).
+- Each message ends with an Origin line: the network's **Origin**, or the
+  BBS's name when that is empty, then this node's address.
+
+#### A board's own Origin line
+
+A board carrying an echo can sign its echomail with its own Origin, such as
+the name of a club that meets there. On the board's screen, press
+<kbd>O</kbd> **Origin (FTN)** and type it. The board's FTN section shows
+the Origin in use.
+
+- An empty line goes back to the network's **Origin**.
+- The whole line, ` * Origin: ` and this node's address included, stays
+  within the 79 characters FTN allows. The prompt says how much fits:
+  50 characters for the address `21:1/199@fsxnet`. A longer one is
+  refused, never cut.
+- Making the board local again with <kbd>E</kbd> **Echo (FTN)**, or giving
+  it an echo of another network, drops its Origin.
 
 #### Real-name echoes
 
@@ -2848,9 +3132,216 @@ under the username instead.
 - **Netmail.** Netmail to a verified real name reaches its account (see
   [Netmail](#netmail)).
 - **Doors** can't post there: a door's label is nobody's real name.
-- **Held posts.** If a verification is revoked or changed while a moderator
-  holds a post, the approved post stays on this BBS, and the node log says
-  why.
+- **Held posts.** A post a moderator approves later goes out under the name
+  it was written under, which is also what the board shows, even if the
+  verification was revoked or changed meanwhile. A post written before the
+  board asked for displayed names has none, so it stays on this BBS, and the
+  node log says why.
+
+### AreaFix and FileFix
+
+The hub's robots link and unlink echoes for you: AreaFix for echomail,
+FileFix for file echoes. Under **Node ▸ Echomail & netmail (FTN)**, press
+<kbd>A</kbd> **AreaFix** or <kbd>F</kbd> **FileFix** and type the request on
+one line. The robot's answer arrives as netmail in your Mail.
+
+| You type | It asks |
+| --- | --- |
+| `+NIX_BSD` or `NIX_BSD` | Link the echo |
+| `-NIX_BSD` | Unlink it |
+| `%LIST`, `%QUERY`, `%LINKED`, `%UNLINKED`, `%AVAIL`, `%HELP` | Lists and help |
+| `%PAUSE`, `%RESUME` | Stop and restart all your echoes for a while |
+| `%RESCAN NIX_BSD R=10` | Send an echo's old messages again, with the robot's own options |
+
+- One request holds up to 50 commands, such as `+NIX_BSD +NIX_BBS %LIST`.
+- A `%` command NetBBS doesn't know goes to the robot exactly as you typed
+  it, with the words after it, up to the next `%` command. Put it last on the
+  line.
+- `%PWD`, `%PASSWORD`, `%PKTPWD` and `%TICPWD` are refused here: they change a
+  password NetBBS stores.
+
+The robots' names and FileFix's password are in the network's editor under
+**Robots**:
+
+- **AreaFix name** and **FileFix name** are `AreaFix` and `FileFix` unless
+  the hub's robots answer to others, such as `AllFix` or `FileMgr`.
+- **FileFix password** stays empty when the hub uses the AreaFix password for
+  both, as most do.
+
+**Change a robot's password.** Under **Settings ▸ Echomail & netmail (FTN)**,
+press <kbd>R</kbd> **Robot password** on the network:
+
+1. Choose AreaFix or FileFix.
+2. Type the new password twice. It is sent to the robot as `%PWD`, under the
+   old password, and stored at once.
+3. Read the robot's reply in your Mail. If it refused, set the old password
+   back in the network's editor.
+
+When AreaFix's password changes and FileFix had none of its own, FileFix keeps
+the old one: the hub only heard about AreaFix. If your hub uses one password
+for both robots, set **FileFix password** once AreaFix confirms. Session and
+packet passwords are agreed with the hub's coordinator and are set in the
+editor.
+
+### Join echoes from the hub's list
+
+A hub's infopack lists its echoes: a `.NA` file for echomail and a `.FA`
+file for file echoes, such as nixNet's `NIXNET.NA`. To join many at once:
+
+1. Unpack the list onto the host.
+2. Under **Node ▸ Echomail & netmail (FTN)**, press <kbd>I</kbd> **Import
+   echo list** and enter the file's path.
+3. In the draft:
+   - **List of** says whether the list is echomail (boards) or file echoes
+     (file areas). It follows the file's extension; change it for a list
+     named otherwise.
+   - **Echoes** opens the checklist. Echoes this network already carries are
+     marked `[=]` and can't be checked.
+   - **Community** is where the new boards or file areas go.
+4. <kbd>S</kbd> **Save**. Each checked echo gets a board or file area named
+   from its description, cut to 40 characters, or from its tag when that
+   name is already taken. Each is mapped to its echo, and one AreaFix or
+   FileFix request asks for all of them, split into requests of 50.
+
+Nothing is created before **Save**. If anything can't be created, nothing is,
+and the draft says why. The list may be up to 1 MiB and 10,000 lines; lines
+that aren't `TAG description` are skipped and counted.
+
+### File echoes
+
+A file echo distributes files the way an echo distributes messages. nixNet,
+for example, sends its weekly nodelist in NIX_LIST and its infopack in
+NIX_INFO. Each file comes with a small `.TIC` file that names it, its echo,
+its CRC and a password.
+
+1. In the network's settings, enter the **TIC password** the hub gave you.
+   Until you do, every file echo is held for you to look at, never accepted.
+2. On each file area that should carry a file echo, use
+   <kbd>F</kbd> **File echo (FTN)** on the area's screen and enter the tag,
+   such as `NIX_INFO`. Each file echo goes to one area, and a Linked area
+   can't carry one.
+3. Ask the hub to send it with FileFix.
+
+#### How file echoes behave
+
+- A file is checked before it is stored: it came from your hub in a secure
+  session (or from one of your points or downlinks, under its own TIC
+  password: see [Points and downlinks](#points-and-downlinks)), its TIC
+  password matches, its area is carried here, its name is
+  a plain file name, and its size and CRC match what arrived. It must be
+  within your **Upload cap** (Settings, Limits & retention), and never over
+  64 MiB. A file that fails a check is held with its TIC and the reason.
+- It goes through the file area's own moderation, as an upload does: in a
+  moderated area it waits under <kbd>P</kbd> **Pending files**.
+- Its description comes from the TIC, else from the archive's
+  `FILE_ID.DIZ`. Its uploader reads as the network and the address that
+  sent it out, such as `nixNet (86:549/1)`.
+- The same file arriving again is dropped, and the call's summary counts it.
+- A TIC may say the new file **replaces** older ones, such as last week's
+  nodelist. That removes only files that also came by TIC into the same
+  area, once the new file is visible. A caller's upload is never replaced:
+  a TIC file with the same name as one is held instead.
+- A file and its TIC can come in different calls. The first to arrive waits
+  in the held store and is paired when the other comes. One still alone
+  after 7 days is deleted, and the log says so.
+
+#### Hatching your own files
+
+To send one of your own files into a file echo, *hatch* it. Your hub passes it
+on to every system that carries the echo, and your own points and downlinks
+that carry it get it from you.
+
+1. Open the file area that carries the echo from the **Files** menu, as a
+   caller would, and put the cursor on the file.
+2. Press <kbd>H</kbd> **Hatch**. Only a SysOp sees the key, and only in an area
+   that carries a file echo.
+3. Answer <kbd>Y</kbd>. The file and its TIC wait for the next call with your
+   hub, and **Status** counts them as files waiting.
+
+- The file keeps its name. A name longer than DOS's 8.3 is sent under a short
+  name, such as `NETBBS4F.ZIP`, and the TIC carries the long one for the
+  systems that read it.
+- The TIC's description is the file's own, so describe the file before you
+  hatch it.
+- A file is hatched once. Press <kbd>H</kbd> on it again and you are asked
+  whether to hatch it again: the new copy tells the receiving systems that it
+  replaces the first one.
+- These files are refused, with the reason:
+  - a file that came over FTN (by TIC, with a netmail, or saved from the held
+    store), so nothing is sent back to the network it came from;
+  - a file still waiting for approval;
+  - a file over 64 MiB;
+  - a file named like a control file (`.TIC`, `.PKT` or `.REQ`);
+  - any file, while the network has no **TIC password**.
+- Each hatch is in the area's <kbd>H</kbd> **History**.
+
+> [!NOTE]
+> **Auto-hatch** sends callers' uploads into the network without you looking
+> at them first. Turn it on only where that is what you want, and keep the
+> area moderated if you want to see each file first.
+
+To hatch callers' uploads automatically, press <kbd>A</kbd> **Auto-hatch** on
+the file area's screen, beside <kbd>F</kbd> **File echo (FTN)**. It is off until you turn it
+on. With it on, each upload is hatched once, as soon as it is approved: at
+once in an unmoderated area, or when you approve it in a moderated one. An
+upload that can't be hatched is still stored, and the log says why.
+
+### File requests
+
+A file request (FREQ) asks another node for files by name, and other nodes
+can ask yours. Both work in the call itself: the files come back in the
+same call when both sides speak binkp/1.1, as NetBBS, binkd and most
+current mailers do.
+
+#### Ask for files
+
+1. Open **Node ▸ Echomail & netmail (FTN)** and press
+   <kbd>R</kbd> **Request files**.
+2. **From node** is your hub. Change it to ask another node, which must be
+   listed in the network's nodelist as answering BinkP.
+3. Under **Files**, type the names, separated by spaces. `*` and `?` match
+   any characters. Three names ask for something special: `FILES`, the
+   node's list of files; `ABOUT`, its description; `NODELIST`, the network's
+   nodelist. A password the node gave you follows its file:
+   `THIS.ZIP !secret`.
+4. Press <kbd>S</kbd> **Send**. The request goes out at once.
+
+What comes back waits under <kbd>H</kbd> **Held items**, marked as
+requested. Save it to a file area with <kbd>S</kbd> **Save**; it does not
+expire. Files that come in a later call are recognised for 14 days.
+
+#### Answer requests
+
+Answering is off until you turn it on, for each network.
+
+1. On each file area whose files other nodes may ask for, press
+   <kbd>O</kbd> **Offer to file requests: no** on the area's screen, which
+   turns it to yes. Only an area anyone could read can be offered: no read
+   level, age gate, verified name or hidden Community. A Linked area can't be offered, and an area
+   carrying another network's file echo is served only on that network.
+2. In the network's settings, under **File requests**, turn on
+   **Answer requests**.
+3. **Who may ask** is **secure links only** by default: your hub, which
+   proves itself with the session password. **Anyone** lets any node ask.
+4. Set the limits: **Files per call** and **MiB per call**, and
+   **Files per node a day** and **MiB per node a day**.
+5. Optionally name an **ABOUT file**, and a **NODELIST file**. Without a
+   NODELIST file, NODELIST gets the network's nodelist as you imported it;
+   turn **Serve NODELIST** off to refuse it.
+
+`FILES` is always answered with a list of every file the request could get.
+A name with a folder or drive in it, or a pattern of wildcards alone such
+as `*.*`, is refused. Passwords are not used: offered files are public, and
+a password in a request is never stored or shown. Whatever the settings, a
+network sends at most 1,000 files and 1 GiB a day by file request.
+
+> [!NOTE]
+> A node calling with binkp/1.0 can't get an answer in the call, and
+> NetBBS does not keep its request for a later one. The request is refused,
+> and the log says why.
+
+Every request, answered or refused, is written to the log. The status
+screen shows the network's last five, made and answered.
 
 ### Netmail
 
@@ -2859,41 +3350,657 @@ Netmail is personal mail to an address written as `Name (zone:net/node)`.
 | Netmail | |
 | --- | --- |
 | **Who may send it** | Each network has a **Netmail level**, and only accounts at that level may send netmail. It starts at 255, SysOp only, because netmail leaves under this BBS's address. |
-| **Who receives it** | Every account, by username, a username it had before a rename, or its verified real name. Netmail for a name with no account here comes to you, and so does netmail for a real name two accounts share. |
-| **Direct delivery** | Import the network's nodelist (below). Netmail to a node whose nodelist entry gives a BinkP host then goes to it directly. |
+| **Who receives it** | Every account, by username, a username it had before a rename, or its verified real name. Netmail to `SysOp` always comes to you, even if an account is called that. |
+| **No such account** | Netmail no account here can take goes back to its sender (below). Set **Bounce unknown** to **no** and it comes to you instead. |
+| **Direct delivery** | Keep the network's nodelist current (below). Netmail to a node whose nodelist entry gives a BinkP host then goes to it directly. |
 | **Via the hub** | The rest goes through the hub, and so does anything a direct call fails to deliver after three tries. |
+| **Flavour** | Each netmail is **Normal**, **Crash** or **Hold**, chosen on the review screen with <kbd>F</kbd> **Flavour** (below). |
+| **Files** | Your own netmail can carry files from a file area (below). Files sent to this BBS land in the network's **Attach area**. |
 
-Import the nodelist either from **Node ▸ Echomail & netmail (FTN)** with
-<kbd>N</kbd> **Nodelist import**, or on the host:
+#### Returned netmail
+
+Netmail for a name no account has, for a verified real name two accounts
+share, or for an account that takes no mail goes back to its sender. The
+reply comes from `Mailer-Daemon` at this BBS's address, says why, and
+quotes the first lines. **Bounce unknown**, in the network's **Netmail**
+section, is on for every network; set it to **no** and such netmail comes to
+you instead, with a line saying who it was for.
+
+Some netmail is never returned, and comes to you with a line saying why:
+
+- netmail from a robot, such as AreaFix, FileFix or `Mailer-Daemon`;
+- netmail that is a returned netmail itself;
+- netmail from an address that already got five returned netmails from this
+  BBS today.
+
+That keeps two misconfigured systems from bouncing mail back and forth.
+
+#### Crash and hold
+
+The <kbd>F</kbd> **Flavour** key on the review screen goes round three
+choices:
+
+- **Normal**, the default: direct when the nodelist lists the node, else
+  through the hub.
+- **Crash**: this BBS calls the node directly and at once, never through the
+  hub. It needs a BinkP address for the node in the nodelist, unless the node
+  is your hub. After five failed calls the netmail is dropped, and its sender
+  gets a letter from the BBS saying so.
+- **Hold**: nothing calls out. The netmail waits for a call with the node
+  that a password proves: your hub, or one of your points or downlinks
+  (below). Held netmail still waiting after 30 days is dropped, and its
+  sender is told.
+
+> [!WARNING]
+> Netmail held for any other node waits, by default, until it expires: that
+> node has no password here, and anyone can call claiming its address.
+> **Held mail, no password** in the network's **Netmail** section gives held
+> netmail and files to a node that calls in, or that this BBS calls, without
+> a password. Turn it on only if you accept that a stranger pretending to be
+> that node could collect them.
+
+**Node ▸ Echomail & netmail (FTN)** counts held netmail under **Waiting**.
+
+#### Files with netmail
+
+To send a file to another node, write the netmail and press
+<kbd>A</kbd> **Attach file** on the review screen. Pick it from a file area,
+as for any letter. When you send, the file goes with the netmail, through
+the hub or directly, on the netmail's flavour.
+
+- Only your own netmail sends files. When others who may send netmail point
+  at a file, the far side gets its name and file area as text, as with a
+  letter to a linked BBS.
+- A file is at most the node's upload limit, and never more than 64 MiB.
+- On the network, the netmail's subject is the files' names, as FTN
+  requires. Your Sent copy keeps the subject you wrote.
+
+Files sent to this BBS with a netmail are stored in the network's
+**Attach area**, set in the **Netmail** section, and listed in the letter
+like any file a letter points at.
+
+- A file shows its sender as its uploader, and goes through the area's
+  moderation. In a moderated area, the letter shows it as not available
+  until you approve it.
+- Whoever may read the area may download the file, so pick an area only the
+  right people can read.
+- Deleting the area leaves the network without an attach area until you pick
+  another.
+- Without an attach area, each file is held for you, and the letter says
+  so. A file is also held when its name is already in the area, it is over
+  the limit, or it came from a caller that didn't prove a password.
+- A file can come before or after its netmail, in another call. Whichever
+  comes first waits up to 7 days for the other.
+
+#### The nodelist
+
+Most networks send their nodelist every week in a file echo, such as nixNet's
+`NIX_LIST`, and some send a small daily diff in between. NetBBS can import
+both as they arrive:
+
+1. Under **Settings ▸ Echomail & netmail (FTN)**, open the network and fill in
+   the **Nodelist** fields:
+   - **Nodelist echo**: the echo's tag, such as `NIX_LIST`;
+   - **List name**: the list's file name without the day number, such as
+     `NIXLIST` for `NIXLIST.289`, or `NODELIST` on FidoNet;
+   - **Diff name**: the diffs' file name, such as `NODEDIFF`, if the network
+     sends diffs. Leave it empty if it doesn't.
+2. Ask the hub to send the echo: press <kbd>F</kbd> **FileFix** and enter
+   `+NIX_LIST` (see [AreaFix and FileFix](#areafix-and-filefix)). The echo
+   needs no file area. If you map it to one as well, the files are stored
+   there too.
+
+What happens to each file:
+
+- **A full list**, plain or in a ZIP (such as `NIXLIST.Z89`), is imported once
+  its CRC-16 matches the check value in its first line.
+- **A diff** is applied to the last list, and the list it makes must pass the
+  same check.
+- **A file that fails** changes nothing: the list you have stays in use, and
+  the file goes to **Held** with the reason. After a failed diff, the network
+  waits for the next full list, and later diffs are not applied until it
+  arrives.
+
+> [!NOTE]
+> A list in an LHA, ARC, 7-Zip, RAR or ARJ archive needs that format's
+> unpacker (see [Mail bundles](#mail-bundles)). Without it, the file is held
+> with the tool to install.
+
+**Node ▸ Echomail & netmail (FTN)** shows, for each network, the list's day
+number, how many nodes it lists, when it was imported and how (full list,
+diff or by hand), whether its CRC-16 was verified, and the last failure.
+
+To import a list by hand, press <kbd>N</kbd> **Nodelist import** on that
+screen, or run on the host:
 
 ```sh
 python -m netbbs.admin ftn-import-nodelist fsxNet FSXNET.280
 ```
 
-### Held packets and status
+Either way the file may be the list itself or an archive holding it. A list whose
+first line carries a check value that doesn't match is refused. A list
+imported by hand is kept like one from the echo, so later diffs apply to it.
 
-Some packets are held instead of tossed:
+### Mail bundles
 
-- a packet from a caller that didn't prove a password;
+A hub sends echomail as *bundles*: archives of packets, named for the day of
+the week (such as `00000063.we0`). NetBBS opens ZIP bundles by itself. For
+other formats it uses an unpacker you install on the host. Installing one is
+all the setup there is:
+
+| Format | Tool | NetBSD (pkgsrc) | Debian, Ubuntu |
+| --- | --- | --- | --- |
+| LHA | `lha`, or `7zz` | `archivers/lha` or `archivers/7-zip` | `lhasa` |
+| ARC | `nomarch` | `archivers/nomarch` | `nomarch` |
+| 7-Zip | `7zz`, `7z` or `7za` | `archivers/7-zip` or `archivers/p7zip` | `7zip` or `p7zip-full` |
+| ARJ | `7zz` or `7z` | `archivers/7-zip` | `7zip` or `p7zip-full` |
+| RAR | `unrar`, or `7zz` | `archivers/unrar` or `archivers/7-zip` | `unrar` |
+
+On NetBSD, for example:
+
+```sh
+pkgin install lha nomarch 7-zip unrar
+```
+
+pkgsrc's `p7zip` is a reduced 7-Zip: it reads neither LHA, ARJ nor RAR.
+
+The same tools read `FILE_ID.DIZ` from uploads in these formats. NetBBS runs
+them in a sandbox and reads what they unpack without writing it to disk. It
+refuses a bundle that would unpack to more than 64 MiB or hold more than 256
+files, or that has a member whose name could escape or be read as an option.
+
+A bundle that no installed tool can open is held, and the reason names the
+tool to install. Install it, then press <kbd>R</kbd> **Release** on the held
+bundle under **Held items** to toss it. A held bundle waits 7 days for this,
+like any file waiting for its TIC.
+
+#### Send bundles
+
+**Bundle outgoing mail** in the network's **Mail bundles** section sends each
+call's mail as one ZIP bundle instead of a bare packet. It is off by default,
+because every hub takes bare packets. Turn it on if your hub asks for
+bundles. The mail counts as sent only once the hub confirms it received the
+bundle.
+
+### Held items and status
+
+Some packets and files are held instead of tossed:
+
+- everything from a caller that didn't prove a password, unopened;
 - a packet addressed to another address;
-- a message that couldn't be stored, for example because a mailbox was full.
+- a message that couldn't be stored, for example because a mailbox was full;
+- a file or message NetBBS couldn't read, with the reason. The rest of that
+  call's mail is tossed as usual;
+- a file echo's file and TIC that failed a check, together;
+- a file waiting for its TIC, or a TIC waiting for its file. An archive with
+  no packets in it is held whole, and any other file inside a mail bundle is
+  held on its own beside the tossed packets;
+- a mail bundle that no installed tool can open (see
+  [Mail bundles](#mail-bundles));
+- a file sent with a netmail that couldn't be stored, such as when the
+  network has no **Attach area** (see [Netmail](#netmail));
+- a file another node sent for your file request (see
+  [File requests](#file-requests)).
+
+The store holds 200 items and 256 MiB. If it is full, what can't be kept is
+counted as lost in the last call's summary and written to the log.
 
 Look at them under **Node ▸ Echomail & netmail (FTN)** with
-<kbd>H</kbd> **Held packets**, then <kbd>R</kbd> **Release** (toss) or
-<kbd>D</kbd> **Delete** each one.
+<kbd>H</kbd> **Held items**:
+
+- <kbd>R</kbd> **Release** tosses a packet as if it came from a known
+  system. On a held mail bundle it opens the bundle and tosses the packets
+  inside. For any other file it says why it can't.
+- <kbd>S</kbd> **Save** stores a held file in a file area you pick, as your
+  own upload. A file held with its TIC keeps the TIC's description. A name
+  already in the area is refused.
+- <kbd>E</kbd> **Export** writes a held file to a folder or path on the
+  host. An existing file is never overwritten, nothing is written through a
+  symbolic link, and the item stays held until you delete it.
+- <kbd>D</kbd> **Delete** throws it away.
 
 **Node ▸ Echomail & netmail (FTN)** also shows each network's last call,
 errors, waiting messages and recently answered calls.
 <kbd>P</kbd> **Poll now** calls the hub at once.
 
+### Unknown echoes
+
+An echo the hub sends that no board carries, or a file echo no file area
+carries, is an *unknown echo*. Its messages and files wait for you instead of
+being lost. **Node ▸ Echomail & netmail (FTN)** counts them, and
+<kbd>U</kbd> **Unknown echoes** lists one row per tag, with how many wait and
+when the first and last came:
+
+- <kbd>C</kbd> **Create** opens a new board, or a new file area for a file
+  echo, with the tag as its name. Saving it carries the echo there and tosses
+  what waited.
+- <kbd>M</kbd> **Map** picks an existing local board or file area that
+  carries no echo, and tosses what waited into it.
+- <kbd>D</kbd> **Delete** drops what waited for that tag.
+
+Tossing again goes through the board's moderation and duplicate checks, and a
+file echo's files through the checks above. At most 1,000 messages wait per
+tag and 10,000 (or 64 MiB) in all; beyond that the oldest are dropped, and
+the status screen counts them.
+
+### IPv6 and TLS
+
+The BBS calls a hub's host name over IPv6 or IPv4, whichever answers first.
+To call an IPv6 address, write it in brackets in **Host**, with the port if it
+is not 24554: `[2001:db8::1]:24554`.
+
+It answers calls on every address, IPv6 and IPv4. To answer on some addresses
+only, list them in **Answer addresses** in a network's **Transport** section,
+such as `192.0.2.7 2001:db8::7`. Like the **Answer port**, it applies to every
+network.
+
+#### Call the hub over TLS
+
+Only if the hub offers BinkP over TLS (binkps):
+
+1. Set the network's **Port** to the hub's TLS port, usually 24553.
+2. Set **Call over TLS** in **Transport**:
+   - **on, certificate pinned** for a hub with a self-signed certificate, the
+     usual case. The first call learns the certificate. If a later call meets
+     a different one, the call is refused and **Last error** shows the new
+     fingerprint.
+   - **on, certificate verified** for a hub whose certificate is signed by a
+     known authority for its host name.
+
+> [!IMPORTANT]
+> When a pinned call is refused, ask the hub whether it renewed its
+> certificate before you accept the new one. If it did, empty **Pinned
+> certificate** and save; the next call learns the new one.
+
+The session password still proves this BBS to the hub, over TLS or not.
+
+#### Answer over TLS
+
+1. Put a certificate and its private key, in PEM files, where the node can
+   read them. A self-signed certificate is common for BinkP, and the one a
+   web server on the same machine uses works too.
+2. In a network's **Transport** section, set **TLS answer port** (usually
+   24553), **Certificate file** and, if the key is in its own file, **Key
+   file**. Open the port to the internet as you did the answer port.
+
+The plain answer port goes on answering. **Node ▸ Echomail & netmail (FTN)**
+shows both ports under **Calls answered**, and a **TLS error** row if the
+files could not be loaded.
+
+From the shell, `python -m netbbs.admin ftn-listen` shows where the BBS
+answers, and sets it with `--host`, `--port`, `--tls-port` (or `off`),
+`--tls-cert` and `--tls-key`. A running node picks a change up within a
+minute.
+
+#### More than one batch per call
+
+NetBBS speaks binkp/1.1 with multiple batches, so mail and files that become
+ready during a call go out in the same call. With an older mailer it falls
+back to binkp/1.0 by itself; there is nothing to set.
+
+### Points and downlinks
+
+Your BBS can serve systems under its own address: **points**, such as a
+user's own offline reader setup, and **downlinks**, other nodes you feed.
+
+| Links | |
+| --- | --- |
+| **Where** | **Settings ▸ Echomail & netmail (FTN)**, highlight the network, <kbd>L</kbd> **Links** |
+| **A point** | Your address with a point number: `21:1/199.1`, `.2` ... It calls you for its mail; you never call it. |
+| **A downlink** | A node you feed, such as `21:1/200`. It calls you, or you call it when mail waits. Its own points are reached through it. |
+| **Password** | Every link needs a session password. Only a call that proves it gets the link's mail. |
+| **Areas** | <kbd>A</kbd> **Areas** on a link: the echoes and file echoes it carries. <kbd>R</kbd> **Robot areas**: what links may link themselves. |
+| **Status** | **Node ▸ Echomail & netmail (FTN)** counts each network's links and what waits for them. |
+
+> [!IMPORTANT]
+> Check your network's rules first. Many networks let a node feed points but
+> not other nodes. nixNet, for one, allows feeding approved points only.
+
+#### Add a point
+
+1. In **Settings ▸ Echomail & netmail (FTN)**, highlight the network and
+   press <kbd>L</kbd> **Links**.
+2. Press <kbd>C</kbd> **Create**. A new link starts as your next free point.
+3. Set **Session password**, and **Packet password** if the point uses one.
+   Set **AreaFix password** so it can link echoes itself, and **TIC
+   password** if it is to get file echoes. Give the point's owner the
+   passwords, with your address and the answer port.
+4. Press <kbd>S</kbd> **Save**.
+5. Give it its echoes: press <kbd>A</kbd> **Areas** on the point, then
+   <kbd>A</kbd> **Add** for each one (see below).
+
+The point's software calls your answer port, so **Answer calls** must be on
+for the network.
+
+#### Add a downlink
+
+Create a link as above, then set **Kind** to **downlink** and type its
+address. Under **Calls**:
+
+- **hold**: it calls you for its mail, as a point does.
+- **poll**: you call it when mail waits, at most every five minutes. Fill in
+  **Host** with where it answers BinkP, and **Port** if it isn't 24554.
+
+**Bundle mail** sends its packets in a ZIP, if it prefers that.
+
+#### Give a link its echoes and file echoes
+
+A link gets an echo or a file echo only when it carries it, and it can post
+only in an echo it carries read-write.
+
+1. On **Links**, highlight the link and press <kbd>A</kbd> **Areas**.
+2. Press <kbd>A</kbd> **Add** and pick an echo or file echo. Only areas a
+   board or file area of yours carries are offered.
+3. Pick an area in the list to switch it between **read-write** and
+   **read-only**. A read-only link gets the area's messages and files, but
+   what it sends to that area is held for you.
+4. <kbd>D</kbd> **Delete** takes an area away from the link.
+
+#### Let links link areas themselves (AreaFix and FileFix)
+
+Your BBS answers its points' and downlinks' AreaFix and FileFix requests,
+as your hub answers yours. A link can link only the areas you offer.
+
+1. On **Links**, press <kbd>R</kbd> **Robot areas**.
+2. Pick each echo or file echo you want links to be able to link. Pick it
+   again to stop offering it; links that carry it keep it.
+3. Give each link an **AreaFix password** (and a **FileFix password**, or it
+   uses the AreaFix one) in its editor.
+
+A request is netmail to `AreaFix` or `FileFix` (the names set on the
+network) at your address, with the link's password as the subject. Your BBS
+acts on it only when it comes in a call that proved the link's session
+password; anyone else's request reaches you in Mail, not acted on. It
+answers by netmail with what it did. A link can send:
+
+| Command | What it does |
+| --- | --- |
+| `+TAG` or `TAG` | Link an area you offer; `*` and `?` match several |
+| `-TAG` | Unlink an area |
+| `%LIST`, `%AVAIL` | The areas offered to it, marking the ones it carries |
+| `%QUERY`, `%UNLINKED` | What it carries; what it could link but doesn't |
+| `%RESCAN [TAG] [n]` | AreaFix only: send the newest `n` messages again (50 by default, at most 200 per echo) |
+| `%PAUSE`, `%RESUME` | Stop and start its echomail and file echoes; netmail still goes |
+| `%PWD new` | Change its own AreaFix or FileFix password |
+| `%HELP` | The list of commands |
+
+> [!NOTE]
+> A link's request never makes your BBS ask your hub for an area. To carry a
+> new echo, link it from your hub and map a board to it first, then offer it.
+
+#### What a link gets
+
+- **Echomail** in the echoes it carries: what your hub sends, what your
+  other links post, and what is written on your boards. Your BBS adds itself
+  and each downlink to SEEN-BY and itself to PATH, so nothing is sent to a
+  system that has seen it, and a message that has passed through your BBS
+  before goes nowhere. Points never appear in SEEN-BY.
+- **Echomail a link posts** goes on to your hub and your other links, with
+  your address in SEEN-BY and PATH. A point's goes as if you wrote it. On a
+  moderated board it goes once you approve the post.
+- **File echoes** it carries: each file that arrives by TIC, from your hub
+  or another link, and each one you hatch, goes on with a TIC under that
+  link's **TIC password**. A link with no TIC password gets no files. A
+  file the link sends goes on to your hub and your other links. In a
+  moderated file area a file goes once you approve it.
+- **Netmail** to a point, a downlink or one of the downlink's points waits
+  for that link alone, of any flavour, and goes in its next call that
+  proves the password. Netmail to a point you haven't set up is refused.
+- **Netmail a point or downlink sends** to another node goes to your hub,
+  with a Via line naming your BBS. Netmail your hub sends for one of your
+  links goes to that link. Files attached to such netmail follow it on the
+  same way. Netmail for any other node that reaches you is still not yours
+  to route, as before.
+- **File requests** from a link are answered in its call, as from any
+  secure link, when the network answers them. A request you make to a
+  point or downlink waits for its next call.
+- A point's mail must say it was written at the point. Anything else it
+  sends is held for you, under **Held items**.
+
+Some mail is held instead of passed on, with the reason: echomail or a TIC
+for an area the link doesn't carry read-write, a TIC with the wrong
+password, a netmail that has passed through your BBS before (a loop), one
+that has passed 30 systems, and one for a point you don't serve.
+
+Mail a link hasn't collected after 30 days is dropped, and its sender is
+told. At most 2,000 messages and 50 files wait for one link; past that,
+what doesn't fit is not sent to it, and the node log says so.
+
+#### Switch a link off or remove it
+
+- **Status** **disabled** keeps the link's address safe: a caller claiming
+  it must still know the password, but gets nothing, and what it sends is
+  held for you. **paused** is set by the link itself with `%PAUSE` and
+  stops its echomail and file echoes, not its netmail.
+- <kbd>D</kbd> **Delete** removes a link after asking. Mail waiting for it is
+  dropped, and its senders are told.
+
+### Publish a pointlist and a nodelist segment
+
+Your BBS can publish two lists for a network:
+
+- a **pointlist** of your points, in the "Boss" format networks collect
+  (FTS-5002);
+- a **nodelist segment** for the net you coordinate, to send to your zone or
+  region coordinator (FTS-5000).
+
+| Publishing | |
+| --- | --- |
+| **Where** | **Settings ▸ Echomail & netmail (FTN)**, highlight the network, <kbd>P</kbd> **Publishing** |
+| **Files** | `POINTS.296`, `NET549.296` ...: the name you set and the day of the year. With **ZIP** on, also `POINTS.Z96`. |
+| **Folder** | The folder you set, or the BBS's own (shown on the screen). Earlier editions stay there. |
+| **Hatch into** | The file echo a list goes out in, if you set one. |
+
+Both lists are off until you switch them on. The screen shows each list's
+last edition, with its day number and CRC-16, and the last failure.
+
+#### List your points
+
+1. On the **Publishing** screen, press <kbd>E</kbd> **Entries for points**. Each point
+   from your **Links** screen is listed with its line.
+2. Pick a point to fill in its line: **System name**, **Location**,
+   **Sysop**, **Phone**, **Speed** and **Flags**. An empty name or sysop
+   uses the link's name, so a point you never edit is still listed.
+3. Set **Listed** to **no** for a point that shouldn't appear. A disabled
+   link is always left out.
+4. Under <kbd>S</kbd> **Settings**, switch **Pointlist** on.
+
+The list starts with `Boss,` and your address, and each point follows as
+`,1,Pat_Point,Auckland,Pat_Smith,-Unpublished-,300,IBN`.
+
+#### Keep a nodelist segment for your net
+
+1. Under <kbd>S</kbd> **Settings**, fill in the **Host line**: your net's
+   name, location and coordinator, and its flags, such as
+   `IBN,INA:bbs.example.org`. Switch **Nodelist segment** on.
+2. Press <kbd>N</kbd> **Nodes**, then <kbd>C</kbd> **Create** for each node
+   in your net. A new line starts from your first downlink in the net that
+   isn't listed yet, with its name and BinkP host filled in. Add its
+   location and sysop.
+3. **Listed as** is a plain node, or **Pvt**, **Hold** or **Down**.
+
+The segment is checked the way your BBS checks a nodelist it receives: its
+first line carries the CRC-16 of the rest.
+
+#### Publish
+
+- Press <kbd>P</kbd> **Publish now**. Today's edition of each list that is
+  on is written, and hatched where a file echo is set. You are asked first
+  only when something goes to the network.
+- Or set **Schedule** to **daily**, or **weekly** on a **Weekday** (Friday
+  by default). A scheduled edition comes out on the first check of that
+  day, while the network is on.
+
+A hatched list goes to your hub with a TIC, as a hatched file does, and
+tells the receiving systems that it replaces your previous edition. It
+needs the network's **TIC password**. Your points and downlinks that carry
+the file echo get it from you too, each under its own **TIC password**; a
+link without one, or one that paused itself, gets nothing.
+
+Fields are plain ASCII. Spaces become underscores, and a comma is refused,
+since commas separate the fields. A line longer than 157 characters is
+refused too, since some list processors drop it.
+
+> [!NOTE]
+> A list that can't be built (no point listed, say) is not written, and the
+> other one still is. A list written but not hatched stays in the folder;
+> the screen says why it wasn't hatched.
+
 ### Not supported
 
-- file echoes (TIC) and file requests;
-- acting as a hub for other nodes;
-- ARC and ARJ bundles. Ask the hub for ZIP bundles or uncompressed packets.
+- carrying an echo for links without a board of your own (pass-through
+  areas), or asking your hub for an area a link wants;
+- sending bundles in any format but ZIP.
 
 > [!NOTE]
 > Check a network's rules before gating its echoes anywhere else.
+
+## QWKnet networks (DOVE-Net)
+
+| At a glance | |
+| --- | --- |
+| **Set up under** | **Settings ▸ DOVE-Net and QWKnet** |
+| **Decide first** | Which network to join, and whether other systems will call yours for it |
+
+NetBBS can join a QWK network, such as DOVE-Net, the network most
+Synchronet BBSes are on, as a node of a hub. It can also be the hub other
+systems call. Each conference of the network is carried by one of your
+boards.
+
+> [!IMPORTANT]
+> It is a gateway, not NetBBS Link. A QWKnet board is never also Linked or
+> FTN, and nothing that arrives over QWKnet is trust-evaluated.
+
+In this chapter: [Join a QWK network](#join-a-qwk-network) ·
+[Carry conferences](#carry-conferences) ·
+[Held messages](#held-messages) · [Serve other systems](#serve-other-systems) ·
+[What QWKnet does not carry](#what-qwknet-does-not-carry)
+
+### Join a QWK network
+
+1. Pick your QWK ID: 2-8 letters and digits, starting with a letter, unique
+   on the network. DOVE-Net lists the IDs in use in `nodes.dat` in
+   `dove-net.zip`.
+2. At the hub's BBS, create an account whose user name is your QWK ID, and
+   say it is for QWK networking. On Vertrauen (`vert.synchro.net`), log in
+   as `New` over Telnet and answer **Yes** to "Is this account to be used for
+   QWK Networking (DOVE-Net)?". Note the password.
+3. In the account's QWK settings at the hub, turn **Include HEADERS.DAT** on.
+   Ctrl-A codes may stay in; NetBBS strips them.
+4. In **Settings ▸ DOVE-Net and QWKnet**, press <kbd>C</kbd> **Create**. A new
+   network starts as DOVE-Net through Vertrauen, the only template, so there
+   is nothing to pick. It fills the name `DOVE-Net`, **Hub QWK ID** `VERT`,
+   **Host** `vert.synchro.net` and **Transport** HTTPS; **Our QWK ID** starts
+   as your QWK BBS ID. Check **Our QWK ID**, then set **Password** to the
+   account's password and **Enabled** to yes. The template fills no password
+   and switches nothing on, **Serve nodes** included, and nothing is stored
+   before <kbd>S</kbd> **Save**.
+5. Press <kbd>S</kbd> **Save**, then map the conferences (below), and press
+   <kbd>P</kbd> **Poll now**.
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| Our QWK ID | your QWK BBS ID | Your account at the hub, and how other systems' routes name your BBS. |
+| Tagline | the BBS's name | The line under every post written on your BBS: ` ■ NetBBS ■ <tagline>`. |
+| UTF-8 | when needed | A post that DOS text (CP437) can carry goes out as DOS text. One with an emoji or another script goes out as UTF-8, marked so. Set it to *never* if a system on the network shows such posts garbled; they then carry `?` instead. |
+| Hub QWK ID | VERT | The hub's ID. It names the packets: `VERT.QWK` from the hub, `VERT.REP` to it. Empty when your BBS is the network's top hub. |
+| Host, Port | vert.synchro.net | Where the hub answers. Port 0 uses the transport's usual one. |
+| Transport | HTTPS | **HTTPS** or **HTTP** call the hub's web server the way Synchronet's `qnet-http` does. **FTP** and **FTPS** do what `qnet-ftp` does, in passive mode only. |
+| Poll every | 240 minutes | How often to call. Posts written on your BBS also go up within a quarter of an hour. |
+
+> [!WARNING]
+> Plain HTTP and FTP send the password readable. Use HTTPS or FTPS wherever
+> the hub offers them.
+
+Each call uploads your new posts and then fetches what waits. The network
+list shows what the last call came to; a failed call is tried again after a
+few minutes. A packet that can't be read, or that names another BBS, is held
+whole under <kbd>H</kbd> **Held**. A large backlog goes up in parts over
+several calls. If the hub refuses even a single post as too large, a copy is
+held there with the reason; the post stays on your board. An FTP hub answers
+the same when its disk is full, so there a post is held only once the hub has
+taken a later one.
+
+### Carry conferences
+
+Highlight the network and press <kbd>M</kbd> **Map conferences**. The list
+shows the boards that can carry a conference: local boards, and those
+carrying one of this network's already. Pick a board and type its conference
+number, such as `2001` for DOVE-Net's General. An empty line makes the board
+local again; its posts stay.
+
+- Messages from the network are posted as `Name (ORIGIN)`, where ORIGIN is
+  the QWK ID of the BBS the message was written on.
+- A moderated board holds them for you, as it holds local posts.
+- What your callers post on the board goes to the hub, with your tagline.
+- Polls are not offered on a QWKnet board.
+- Mail the hub sends to `SYSOP` or your QWK ID reaches you; mail to one of
+  your accounts by name reaches that account.
+
+> [!NOTE]
+> A board carries one network: a Linked or FTN board can't carry a
+> conference until you make it local.
+
+### Held messages
+
+A message for a conference no board carries is held, by conference. Highlight
+the network and press <kbd>H</kbd> **Held**:
+
+- <kbd>R</kbd> **Re-toss** posts a conference's messages once a board carries
+  it.
+- <kbd>D</kbd> **Delete** drops them.
+
+The newest 2,000 messages per network are kept, for 30 days.
+
+### Serve other systems
+
+Your BBS can be the hub for other systems, NetBBS or Synchronet, for a
+network you run or for one you pass on.
+
+1. In the network's settings, turn **Serve nodes** on. For a network of your
+   own, leave **Hub QWK ID** empty; your QWK ID there is the hub's.
+2. Highlight the network, press <kbd>N</kbd> **Nodes**, then
+   <kbd>C</kbd> **Create** for each system.
+3. Set **QWK ID** to the system's QWK ID and **Password**, typed unseen.
+   **Conferences** starts with all of the network's; untick what it doesn't
+   carry.
+4. Press <kbd>S</kbd> **Save** and give the system's SysOp the details:
+
+| They need | Value |
+| --- | --- |
+| Hub ID | your QWK ID on this network |
+| User name | their QWK ID |
+| Password | the one you set |
+| A Synchronet call-out command | `?qnet-http -s %s <your host> <password>` |
+| A NetBBS network | Transport HTTPS, Host your host |
+
+Nodes call your web listener at `/qwk.ssjs`, so the web listener must be
+reachable from the internet.
+
+> [!IMPORTANT]
+> Put the web listener behind TLS, as for callers' browser logins. Nodes
+> send their password with every call, readable over plain HTTP.
+
+- Each node gets what was posted after its account was made: your callers'
+  posts, the other nodes' and, on a network you pass on, the hub's. It never
+  gets its own posts back.
+- **Packet size** (2,000 messages) and **Reply packet limit** (4,096 KiB)
+  bound each call. A packet is served again until the node confirms it.
+- The node list shows each account's last fetch, upload and outcome.
+- An address that fails 10 logins in 15 minutes is refused until the window
+  passes. A node account that is off is refused too.
+
+Your BBS serves nodes over HTTP only, never FTP: a node whose software can't
+call a hub over HTTP can't use your BBS as its hub.
+
+### What QWKnet does not carry
+
+- routed QWKnet netmail, and mail between your BBS and its nodes;
+- Synchronet's control messages, such as `ADD` and `DROP`: change a node's
+  conferences in its account;
+- polls and votes;
+- file requests and attachments;
+- messages passed from one network to another.
 
 ## Daily operation
 
@@ -2919,7 +4026,7 @@ Check the dashboard's:
 - free disk space;
 - recent errors.
 
-Staff and moderators see what waits for them under **Moderation (n)** and on
+Staff and moderators see what waits for them under **Approvals (n)** on the main menu and on
 the Staff console, so a queue can empty while you are away.
 
 Choose welcome/masthead/banner presets through **Settings**; preview before
@@ -2967,14 +4074,42 @@ and applied without a restart:
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| Upload cap | 100 MiB | Largest single upload, over Zmodem and the browser. Keep a reverse proxy's body limit at least 1 MiB higher. |
-| Grace before deletion | 7 days | How long an expired post or file waits before it is deleted. An expired file can be recovered from its area until then. |
-| Invitation expiry | 7 days | When an unaccepted channel invitation lapses. Clear the field for invitations that never expire. |
+| Upload cap | 100 MiB | Largest single upload, over Zmodem and the browser. Files arriving by FTN file echo or netmail attachment are held to it too, at most 64 MiB. Keep a reverse proxy's body limit at least 1 MiB higher. |
+| Grace before deletion | 7 days | How long an expired post or file waits before it is deleted. An expired file can be recovered from its area until then. A change counts for items already expired. |
+| Invitation expiry | 7 days | When an unaccepted channel invitation lapses. Clear the field for invitations that never expire. A change applies to invitations sent afterwards. |
 | Chat scrollback | 100 messages | Lines each channel keeps, carried Link channels included. Lowering it trims a channel the next time someone speaks there. |
 | Node map level | 0 | The lowest level that may open **Directory ▸ Node map**. A guest is an ordinary account: set this above the guest account's level to keep the map from guests. |
 | Mail level | 0 | The lowest level that may open **E-mail**: read, write and reply, here and to other BBSes. Below it the main menu offers no E-mail. Mail sent to an account below it still arrives and waits until you raise the account's level. |
 | Cross-post boards | 5 boards | The most message boards one new post may go to with **To boards** on its review screen, the board it was written on included. Each board gets its own copy, so this bounds what one post writes. 1 turns cross-posting off. |
 | Oneliner level | 0 | The lowest level that may add a line to the oneliner wall. Every caller can read it. A guest is an ordinary account: set this above the guest account's level to keep guests read-only. |
+
+### Offline mail (QWK)
+
+Callers find offline mail as <kbd>Q</kbd> **QWK offline mail** on the
+message board list. A packet holds their unread mail and the boards they
+follow, to read in a QWK reader such as MultiMail; the reply packet the
+reader makes is posted here.
+
+- **Replies go through the usual checks.** Each reply is posted as if the
+  caller had written it online: a board's write level, name and age gates
+  and moderation all apply, a post on a shared or FTN board goes out to the
+  other BBSes, and each reply is reported back to the caller, refused ones
+  with the reason. The guest account gets no packets.
+- **Transfers** use Zmodem or the browser links the file areas use. A node
+  without a public web address hands browser links only to callers in its
+  browser terminal.
+
+**Settings ▸ QWK offline mail** holds its two node-wide values, saved
+together:
+
+| Setting | Default | Effect |
+| --- | --- | --- |
+| QWK packet size | 2,000 messages | The most messages one packet holds (50-10,000). The rest wait for the caller's next packet. A packet also stops at 16 MiB of text. |
+| QWK BBS ID | from the node name | The name packets carry (`ID.QWK`) and that a reply packet (`ID.REP`) must match: 1-8 letters and digits. Empty uses the node's display name, cut to fit. |
+
+> [!WARNING]
+> Set the BBS ID once. Readers file packets by it, and reply packets made
+> for an old ID are refused.
 
 ### The guest account
 
@@ -3025,10 +4160,11 @@ Each guest call is kept apart from the next in three more ways:
 - **Posts and files:** it may edit, withdraw or describe only the posts and
   files it wrote during that call. Whatever earlier guests wrote under the
   account stays as it is, and says so.
-- **Bundled games:** it plays Voidrunner, War Dialer and Retro Trivia under an
-  identity of its own, with a save that is thrown away at hang-up. A guest
-  sees the real Hall of Fame and the real War Dialer world, but its career,
-  its callsign and its moves never reach them.
+- **Bundled games:** it plays Voidrunner, War Dialer, Lunar Lander and Retro
+  Trivia under an identity of its own, with a save that is thrown away at
+  hang-up. A guest sees the real Hall of Fame, War Dialer world and best
+  pilots, but its career, its callsign, its moves and its landings never
+  reach them.
 
 > [!WARNING]
 > Your own (non-bundled) doors still see the guest account; gate them by
@@ -3065,7 +4201,7 @@ Under **Operations ▸ Node and sessions**:
 | --- | --- |
 | <kbd>W</kbd> **Who** | Lists sessions and disconnects one. |
 | <kbd>O</kbd> **Observe live** | Opens the Monitor (below). |
-| <kbd>M</kbd> **Maintenance mode** | Blocks new non-SysOp logins. |
+| <kbd>M</kbd> **Maintenance mode** | Blocks new non-SysOp logins until you turn it off or the node restarts; connected callers stay. |
 | <kbd>D</kbd> **Drain** | Warns and disconnects non-SysOp sessions after a delay. |
 | <kbd>L</kbd> **Lock & drain** | Combines both for planned work. |
 | <kbd>S</kbd> **Shutdown** | Stops the node after warning callers. |
@@ -3372,7 +4508,7 @@ main menu.
 - Descriptions stay on the normal list.
 - A page holds as many entries as the region has rows, and the keys work as on
   the normal list: type the number, move with the arrow keys, page with
-  <kbd>N</kbd> and <kbd>P</kbd>, and search with <kbd>S</kbd>.
+  <kbd>&lt;</kbd> and <kbd>&gt;</kbd>, and search with <kbd>/</kbd>.
 
 A caller gets the normal list:
 
@@ -3446,6 +4582,14 @@ telnet caller 203.0.113.9 terminal type: 'syncterm' (answered); character set cp
 
 Look there if a caller's screen looks wrong.
 
+**Quarter blocks:** NetBBS also asks each Telnet and SSH terminal for its
+*answerback*. PuTTY answers `PuTTY` unless its user changed that, and
+PuTTY's default fonts lack the quarter blocks (`▗▟▙▖`) that some games,
+such as Lunar Lander, draw pictures with. Such a caller gets half blocks in
+their place, and the log line ends `answerback 'PuTTY', no quarter blocks`.
+A caller with a better font sets **Profile ▸ Quarter blocks** to On. Doors
+learn the result from `door_info.json`'s `quadrants` field.
+
 Classic terminals:
 
 - Classic terminals such as SyncTERM jump to the next line as soon as they
@@ -3464,7 +4608,8 @@ Classic terminals:
 
 **After sign-in:**
 
-- Each caller's own **Profile ▸ Character set** choice applies.
+- Each caller's own **Profile ▸ Character set** and **Quarter blocks**
+  choices apply.
 - A caller whose terminal wasn't recognised is asked once which of two sample
   lines looks right.
 
@@ -3498,7 +4643,7 @@ up a letter that every new account finds unread in its mailbox.
 | At a glance | |
 | --- | --- |
 | **Where** | **Operations ▸ Full backups** in the SysOp console |
-| **From the shell** | `python -m netbbs.backup create`, `python -m netbbs.backup restore` |
+| **From the shell** | `python -m netbbs.backup create`, `python -m netbbs.backup verify`, `python -m netbbs.backup restore` |
 | **Decide first** | Where backups go, how often, and how you copy them off the machine |
 
 In this chapter: [Know what belongs to the node](#know-what-belongs-to-the-node) ·
@@ -3518,6 +4663,7 @@ Files, keys, and game saves also live outside it. For `/var/lib/netbbs/netbbs.db
 | Managed-DNS state and credentials | Database plus credential files beside it |
 | SSH host key and custom banners | Files beside the database that begin with its file name minus `.db`, e.g. `netbbs_ssh_host_key`, `netbbs_ssh_host_key_rsa` and `netbbs_welcome_banner.ans` (see [Custom banners and mastheads](#custom-banners-and-mastheads)) |
 | War Dialer world | `/var/lib/netbbs/netbbs.db.doors/war-dialer.db`, unless overridden |
+| Lunar Lander pilot records | `/var/lib/netbbs/netbbs.db.doors/lunar_lander/pilots.db`, unless the door's profile sets `DOOR_LL_DATA_DIR` |
 | Voidrunner careers | `/var/lib/netbbs/netbbs.db.doors/voidrunner/`, unless `VOIDRUNNER_SAVE_DIR` overrides it (a node upgraded from the old default copies the service account's `~/.netbbs/voidrunner_saves/` there at its first start) |
 | Third-party games | Each door's installation directory and any author-documented external state |
 | TOML and service configuration | `/etc/netbbs/` and the installed service files |
@@ -3540,7 +4686,9 @@ account can access.
 2. From a live SysOp console, open **Operations ▸ Full backups** and press
    <kbd>C</kbd> **Create backup now**. It writes a timestamped directory under
    `netbbs_backups/` beside the database, or under the destination you set.
-3. Check the reported path and game coverage.
+3. Check the reported path and game coverage. A warning about missing or
+   damaged files is explained under
+   [Backup warns about stored files](#backup-warns-about-stored-files).
 
 #### Schedule backups
 
@@ -3579,6 +4727,36 @@ sudo -u netbbs /var/lib/netbbs/.venv/bin/python -m netbbs.backup create \
 ```
 
 The destination must not already exist; choose a fresh name for each backup.
+A backup that fails removes what it had written, so you can run it again with
+the same name.
+
+On NetBSD and Linux only the account that made a backup can read it. A script
+that copies backups elsewhere must run as that account or as root. In a copy,
+installed door games keep the permissions they had on your board, so other
+accounts may be able to read those; everything else stays private.
+
+Backups made with NetBBS 7.46.0 or earlier keep their old permissions. Run
+`chmod 700` on the directory of each one you keep.
+
+#### Verify a backup
+
+`verify` tells you whether a backup is complete, without restoring it:
+
+```sh
+sudo -u netbbs /var/lib/netbbs/.venv/bin/python -m netbbs.backup verify \
+  --from /var/lib/netbbs/backups/pre-upgrade-20260913
+```
+
+It checks the manifest and its checksums, the database's integrity, the node
+identity, and that every file listed in a file area is there, whole and
+unaltered. It lists everything it finds and exits with a non-zero status if
+anything is wrong, so a script can act on it. It changes nothing in the backup,
+and the node can stay running.
+
+- Run it on the copy you keep on another machine, too. That needs NetBBS
+  installed there, but no node.
+- Copies of [door installations](#other-games-and-door-installations) have no
+  checksums, so `verify` can't check them.
 
 #### Voidrunner careers
 
@@ -3619,6 +4797,10 @@ that silently captured no careers at all
 War Dialer has separate world capture and restore rules; see the
 [door guide](NetBBS-door-guide.md).
 
+Lunar Lander's pilot records are included automatically and can be backed up
+while callers play. Restore puts them back beside the database; stop the node
+first, as for any restore.
+
 Third-party installation directories are excluded unless you include them:
 press <kbd>D</kbd> on the Backup screen to switch its **Door installations**
 setting on or off. The Backup screen shows the door sections, and that option,
@@ -3649,8 +4831,8 @@ This is **manual work outside NetBBS**:
   own backups on this machine.
 - Also preserve TOML, service configuration, and any game data outside the
   captured paths.
-- Inspect `manifest.json` and the coverage messages before relying on an
-  archive.
+- Run [`verify`](#verify-a-backup) on the copy and read the coverage messages
+  before relying on an archive.
 
 ### Restore
 
@@ -3739,14 +4921,20 @@ The steps run in order, and a failure stops the rest and says why:
 1. Download the release's wheel from GitHub and check it against the SHA-256
    digest the release publishes. A wheel without a published digest is not
    installed.
-2. Back up this node to `netbbs_backups/` beside the database, the same as
-   <kbd>C</kbd> **Create backup now** under **Operations ▸ Full backups**.
+2. Back up this node to the backup destination (`netbbs_backups/` beside the
+   database unless you set another), the same as <kbd>C</kbd>
+   **Create backup now** under **Operations ▸ Full backups**.
 3. `pip install` the wheel into the environment NetBBS runs from, with the same
    extras. pip also fetches any newer dependency the release needs. A failed
    pip run shows its last lines of output. The install is refused for:
    - a system Python (not a virtual environment);
    - a development checkout;
    - an environment the service account cannot write.
+
+   The new version then checks this node's TOML file and command-line options.
+   If it does not accept them, the node is not restarted and keeps running the
+   old version, and the screen says what to correct. Correct it on the host,
+   then restart the service.
 4. Restart, or not, as <kbd>R</kbd> **Restart after install** says:
 
    | Setting | Effect |
@@ -3782,7 +4970,9 @@ This route is **manual, on the host**, and always available:
 3. Stop NetBBS through its service manager.
 4. Install the selected GitHub-release wheel into the same virtual environment,
    using the same extras as before.
-5. Start the service and verify a real login, content, file transfer, and
+5. [Check your TOML file](#mistakes-in-the-toml-file) with the new version,
+   which may refuse a mistake the old one let pass.
+6. Start the service and verify a real login, content, file transfer, and
    games.
 
 Startup applies required database migrations. An older build refuses a
@@ -3824,7 +5014,7 @@ operator action.
 | [Callers and accounts](#callers-and-accounts) | [Caller cannot log in](#caller-cannot-log-in) · [Forgotten password or locked out](#forgotten-password-or-locked-out) · [Caller can read but cannot contribute](#caller-can-read-but-cannot-contribute) |
 | [Connections](#connections) | [SSH import fails on NetBSD](#ssh-import-fails-on-netbsd) · [SSH client cannot connect](#ssh-client-cannot-connect) · [SSH host key was readable by other accounts](#ssh-host-key-was-readable-by-other-accounts) · [Browser terminal or upload fails](#browser-terminal-or-upload-fails) · [No file-transfer link](#no-file-transfer-link) · [Callers or peers cannot reach your address](#callers-or-peers-cannot-reach-your-address) |
 | [Content, Link and games](#content-link-and-games) | [Find misses or lists the wrong content](#find-misses-or-lists-the-wrong-content) · [Peers connect but content is missing](#peers-connect-but-content-is-missing) · [Game is busy, fails, or loses state](#game-is-busy-fails-or-loses-state) |
-| [Keys and backups](#keys-and-backups) | [A node key may have leaked](#a-node-key-may-have-leaked) · [Voidrunner: NOT CAPTURED](#voidrunner-not-captured) · [Voidrunner: no saves at](#voidrunner-no-saves-at) |
+| [Keys and backups](#keys-and-backups) | [A node key may have leaked](#a-node-key-may-have-leaked) · [Voidrunner: NOT CAPTURED](#voidrunner-not-captured) · [Voidrunner: no saves at](#voidrunner-no-saves-at) · [Backup warns about stored files](#backup-warns-about-stored-files) |
 
 ### Starting the node
 
@@ -3976,6 +5166,22 @@ shell's home.
 
 Backup says `Voidrunner: no saves at ...`. The node named that directory
 itself and there is nothing in it -- nobody has played. Nothing to do.
+
+#### Backup warns about stored files
+
+Backup says that stored files are missing or damaged on this node's disk, and
+names them. The rest of the backup is good. The named files are still listed in
+their file areas, but callers can't get their proper content, and a node
+restored from this backup lists them with no content at all.
+
+- **Check:** an older backup may still have them. Run
+  `python -m netbbs.backup verify` on this backup: it shows where each file
+  belongs, as `files/ab/abcd...`. Look for the same path in the older one.
+- **Fix:** copy the file from there to the same place under `netbbs_files/`
+  beside the database, readable by the node's account. Or move the damaged file
+  away, if there is one, and upload the same file again: the old entry then
+  works as well.
+- Files that went missing without anyone deleting them can mean a failing disk.
 
 ### Reading the logs
 

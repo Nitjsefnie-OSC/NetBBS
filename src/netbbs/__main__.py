@@ -65,6 +65,7 @@ from netbbs.net.nodeconfig import ConfigError, LinkConfig, NodeConfig, effective
 from netbbs.net.session_registry import ActiveSessionRegistry
 from netbbs.net.shutdown import SequenceScheduler, run_shutdown_sequence
 from netbbs.net.throttle import LinkRequestThrottle, LoginThrottle
+from netbbs.optional_deps import why_unavailable
 from netbbs.selfupdate import run_scheduled_update_check
 from netbbs.update_apply import RESTART_EXIT_CODE, reconcile_install_at_startup, restart_exit_requested
 from netbbs.storage.database import Database, DatabaseIntegrityError
@@ -334,6 +335,8 @@ async def _start_servers(
     # is where the lane and the node identity it needs exist) and
     # served on the web listener's own application.
     transfers=None,
+    # Issue #1482: the QWKnet hub's endpoint, on the same application.
+    qwknet=None,
 ) -> list:
     """
     Start every enabled, available listener. On any failure partway
@@ -411,11 +414,9 @@ async def _start_servers(
     if config.ssh.enabled:
         try:
             import asyncssh  # noqa: F401
-        except ImportError:
-            _logger.warning(
-                "SSH is enabled in configuration but asyncssh is not installed — "
-                "skipping SSH listener (pip install netbbs[ssh])"
-            )
+        except ImportError as exc:
+            _logger.warning("SSH is enabled in configuration but %s — skipping SSH listener",
+                            why_unavailable(exc, "asyncssh", "ssh"))
         else:
             # Import outside the try above: only "asyncssh itself is
             # missing" should produce the "not installed" message. A
@@ -442,18 +443,16 @@ async def _start_servers(
     if config.web.enabled:
         try:
             from netbbs.net.web import WebServer
-        except ImportError:
-            _logger.warning(
-                "web is enabled in configuration but aiohttp is not installed — "
-                "skipping web listener (pip install netbbs[web])"
-            )
+        except ImportError as exc:
+            _logger.warning("web is enabled in configuration but %s — skipping web listener",
+                            why_unavailable(exc, "aiohttp", "web"))
         else:
             await _start_one(
                 "web",
                 WebServer(
                     host=config.web.host, port=config.web.port,
                     session_handler=session_handler, transfers=transfers,
-                    trusted_proxies=config.web.trusted_proxies,
+                    trusted_proxies=config.web.trusted_proxies, qwknet=qwknet,
                 ),
             )
             any_interactive_started = True
@@ -462,11 +461,9 @@ async def _start_servers(
     if config.link.enabled:
         try:
             from netbbs.link.transport import LinkServer
-        except ImportError:
-            _logger.warning(
-                "Link is enabled in configuration but aiohttp is not installed — "
-                "skipping Link listener (pip install netbbs[web])"
-            )
+        except ImportError as exc:
+            _logger.warning("Link is enabled in configuration but %s — skipping Link listener",
+                            why_unavailable(exc, "aiohttp", "web"))
         else:
             assert link_node is not None  # run() constructs it exactly when config.link.enabled
             if own_hello_provider is None:
@@ -553,7 +550,7 @@ async def _start_servers(
             await already_started.stop()
         raise StartupError(
             "no interactive listener actually started — every enabled transport "
-            "either failed to bind or is missing its optional dependency; the node "
+            "either failed to bind or could not load its optional dependency (see the warnings above); the node "
             "has nothing to serve"
         )
 
@@ -695,8 +692,19 @@ async def run(
     mrc_bridge = MrcBridge(hub=hub, lane=background_lane, version=__version__, presence=presence)
     # Design doc §6.8: one FTN mailer per node. It calls only networks a
     # SysOp has enabled, read on every pass, so a node with none stays idle.
-    ftn_mailer = FtnMailer(background_lane)
-    ftn_listener = FtnListener(background_lane)
+    # Both answer file requests in a session's later batches (issue #1475).
+    from netbbs.ftn.freq import FreqAnswerer
+
+    ftn_mailer = FtnMailer(background_lane, batch_hook=FreqAnswerer(background_lane))
+    ftn_listener = FtnListener(background_lane, batch_hook=FreqAnswerer(background_lane))
+    # Issues #1481 and #1482 (design doc §6.11): one QWKnet mailer, which
+    # calls only the hubs of networks a SysOp has enabled, and the hub's
+    # endpoint for the nodes this node serves, on the web listener.
+    from netbbs.qwknet.hub import QwknetHub
+    from netbbs.qwknet.mailer import QwknetMailer
+
+    qwknet_mailer = QwknetMailer(background_lane)
+    qwknet_hub = QwknetHub(background_lane)
     # Issue #466: every door service this node owns. Constructed here so the
     # session handlers below can close over it, but nothing is *started* until
     # inside the lifecycle try/finally -- a supervisor started before that
@@ -888,6 +896,7 @@ async def run(
             mrc_bridge=mrc_bridge,
             ftn_mailer=ftn_mailer,
             ftn_listener=ftn_listener,
+            qwknet_mailer=qwknet_mailer,
             backup_identity_dir=config.identity_dir,
             transfers=transfer_grants,
             door_services=door_services,
@@ -919,6 +928,7 @@ async def run(
             mrc_bridge=mrc_bridge,
             ftn_mailer=ftn_mailer,
             ftn_listener=ftn_listener,
+            qwknet_mailer=qwknet_mailer,
             backup_identity_dir=config.identity_dir,
             transfers=transfer_grants,
             door_services=door_services,
@@ -1370,6 +1380,7 @@ async def run(
         await mrc_bridge.start()
         await ftn_mailer.start()
         await ftn_listener.start()
+        await qwknet_mailer.start()
         # Issue #475: this node's file-transfer grants, and the gateway
         # that redeems them. Only meaningful with the web listener
         # running -- that HTTP server is where the endpoint lives -- so a
@@ -1382,15 +1393,13 @@ async def run(
         if config.web.enabled:
             try:
                 import aiohttp  # noqa: F401  -- the endpoint's own dependency
-            except ImportError:
+            except ImportError as exc:
                 # The web listener will be skipped below for the same
                 # reason, and a node that advertises transfer links with
                 # nothing serving them is worse than one that never
                 # mentions them (Codex review).
-                _logger.warning(
-                    "web is enabled in configuration but aiohttp is not installed -- "
-                    "file transfer links are unavailable"
-                )
+                _logger.warning("web is enabled in configuration but %s — file transfer links are unavailable",
+                                why_unavailable(exc, "aiohttp", "web"))
             else:
                 from netbbs.net.file_transfer import TransferGateway, TransferGrants
 
@@ -1418,6 +1427,7 @@ async def run(
             # /transfer route and every link printed from the grant
             # table above answers 404 (Codex review).
             transfer_gateway,
+            qwknet=qwknet_hub,
         )
 
         # Issue #555, after the listeners are bound for the same reason
@@ -1495,11 +1505,9 @@ async def run(
                 import aiohttp
 
                 from netbbs.link.sync import run_link_sync
-            except ImportError:
-                _logger.warning(
-                    "Link is enabled but aiohttp is not installed — "
-                    "skipping the Link sync task (pip install netbbs[web])"
-                )
+            except ImportError as exc:
+                _logger.warning("Link is enabled but %s — skipping the Link sync task",
+                                why_unavailable(exc, "aiohttp", "web"))
             else:
                 assert own_hello_provider is not None
                 # trust_env=True: honor HTTP_PROXY/HTTPS_PROXY/NO_PROXY so a
@@ -1735,6 +1743,7 @@ async def run(
         await mrc_bridge.close()
         await ftn_listener.close()
         await ftn_mailer.close()
+        await qwknet_mailer.close()
         foreground_lane.close()
         background_lane.close()
         db.close()

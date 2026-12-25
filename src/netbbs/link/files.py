@@ -51,8 +51,9 @@ from netbbs.link.protocol import (
     MAX_CATALOGUED_FILE_SIZE_BYTES,
     MAX_FILE_DESCRIPTOR_FILENAME_BYTES,
 )
+from netbbs.row_identity import still_exists
 from netbbs.storage.database import Database
-from netbbs.timeutil import utc_now_iso
+from netbbs.timeutil import carried_utc_iso, utc_now_iso
 
 _logger = logging.getLogger(__name__)
 
@@ -134,6 +135,11 @@ def link_file_area(
     """
     if is_area_linked(db, area):
         raise LinkFilesError(f"file area {area.name!r} is already Linked")
+    # Design doc §6.8 (issue #1462): an area is local, Linked or FTN, never
+    # two -- a file echo's files would otherwise get a Link file_descriptor.
+    row = db.connection.execute("SELECT * FROM file_areas WHERE id = ?", (area.id,)).fetchone()
+    if row is not None and "ftn_file_echo" in row.keys() and row["ftn_file_echo"]:
+        raise LinkFilesError(f"file area {area.name!r} carries an FTN file echo; an area is Linked or FTN, not both")
     if default_max_file_age_days is not None and usable_max_age_days(default_max_file_age_days) is None:
         raise LinkFilesError(
             f"recommended maximum file age must be at least 1 day, got {default_max_file_age_days}"
@@ -309,7 +315,10 @@ def list_remote_files(db: Database, area: FileArea) -> list[RemoteFile]:
     """Every catalogued file for `area`, fetched or not -- the acceptance
     criterion's own "discover and list... without fetching any file
     content." Ordered newest first, matching `netbbs.files.entries.
-    list_files`' own default ordering."""
+    list_files`' own default ordering. Nothing once `area` is deleted, even
+    if a newer area has its row number."""
+    if not still_exists(db, "file_area", area):
+        return []
     return [
         _remote_file_from_row(row)
         for row in db.connection.execute(
@@ -532,7 +541,7 @@ def materialize_carried_file_descriptor(
             # cut down -- a wordy peer is not a protocol violation.
             file_id, area_local_id, origin_fingerprint, payload["filename"],
             fit_description(payload["description"]) if payload.get("description") else None,
-            payload["size_bytes"], payload["sha256"], payload["created_at"],
+            payload["size_bytes"], payload["sha256"], carried_utc_iso(payload["created_at"]),
             json.dumps(descriptor.to_dict()),
         ),
     )

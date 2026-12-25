@@ -51,13 +51,17 @@ from netbbs.auth.users import (
 from netbbs.identity.addressing import is_valid_user_part, user_part_problem
 from netbbs.link.boards import LinkContext
 from netbbs.ftn.netmail import (
+    FLAVOUR_LABELS,
     format_ftn_recipient,
     is_ftn_recipient,
+    may_attach_files,
     netmail_notice,
     netmail_refusal,
     parse_ftn_recipient,
     send_netmail,
+    sent_outcome,
 )
+from netbbs.ftn.outbound import CRASH, FLAVOURS, HOLD, NORMAL
 from netbbs.link.mail import (
     DELIVERY_STATUS_LABELS, RELAYED_DISPLAY_STATUS, LinkMailError, acknowledge_delivery_notices, compose_link_message,
     delivery_display_status, delivery_explanation, record_resend,
@@ -80,6 +84,7 @@ from netbbs.mail import (
     MailBlockError,
     MailboxFullError,
     MailError,
+    MailKey,
     MailMessage,
     RECEIPT_HIDDEN,
     RECEIPT_NOT_READ,
@@ -162,7 +167,7 @@ from netbbs.net.composition import (
 )
 from netbbs.net.confirm import prompt_yes_no
 from netbbs.net.draft_storage import (
-    delete_draft, delete_draft_fields, load_draft, load_draft_fields, save_draft_fields,
+    delete_draft, delete_draft_fields, draft_under_review, load_draft, load_draft_fields, save_draft_fields,
 )
 from netbbs.net.editor_preference import fullscreen_editor_enabled
 from netbbs.net.menu_description_preference import menu_description_level
@@ -200,7 +205,6 @@ from netbbs.rendering import (
     LABEL_COLOR,
     METADATA_COLOR,
     MUTED_COLOR,
-    RULE_COLOR,
     SUCCESS_COLOR,
     VALUE_COLOR,
     WARNING_COLOR,
@@ -208,6 +212,8 @@ from netbbs.rendering import (
     action_bar,
     colored,
     display_width,
+    list_rule,
+    list_width,
     menu_grid,
     menu_key,
     sanitize_text,
@@ -218,6 +224,7 @@ from netbbs.rendering import (
 from netbbs.rendering.post_body import plain_post_body, post_body_mode, post_body_rows, post_body_text
 from netbbs.rendering.charset import ellipsis_for
 from netbbs.rendering.reflow import wrap_terminal_text
+from netbbs.rendering.rot13 import rot13
 from netbbs.storage.database import Database
 from netbbs.storage.execution import DatabaseLane
 from netbbs.timeutil import format_for_display, resolve_display_preferences
@@ -430,38 +437,46 @@ _IDENTITY_NOTE = (
     "Open the message for details."
 )
 
+# What each key of a letter does, for its help screen.
+_INBOX_LETTER_HELP = {
+    "r": "Write back to the sender, their letter quoted",
+    "a": "Write back to the sender and everyone it went to",
+    "f": "Send a copy of this letter on to someone else",
+    "g": "Download a file this letter points at",
+    "u": "Mark it unread again; the list shows it as new",
+    "k": "Yes moves it to Kept, which never drops letters",
+    "e": "Delete your copy; the sender keeps theirs",
+    "d": "Show spoiler text decoded, on your screen only",
+    "s": "Yes stops their mail and live messages to you",
+}
+_SENT_LETTER_HELP = {
+    "r": "Write to the same people again, as a new letter",
+    "s": "Send it again to those it did not reach",
+    "f": "Send a copy of this letter on to someone else",
+    "e": "Delete it from Sent; the recipient keeps theirs",
+}
+
 _LIST_HELP = [
-    "Up/Down      move the highlight",
-    "Enter, 01-99 read the highlighted message, or row number NN",
-    "             (or one digit and Enter)",
-    "< / >        previous page, next page (also PgUp/PgDn,",
-    "             Left/Right)",
-    "C            write a new message",
-    "D            resume or delete your unfinished letter",
-    "S            your sent mail; B there comes back to the Inbox",
-    "V            your kept mail; B there comes back to the Inbox",
-    "U            mark the highlighted message unread, or read",
-    "M, Space     mark the highlighted message, or unmark it",
-    "E            erase (delete) the marked messages, or the",
-    "             highlighted one",
-    "K            keep the marked (or highlighted) messages, or in",
-    "             Kept, move them back to the Inbox",
-    "P            purge: delete every read message in the Inbox",
-    "O            order: newest first, unread first (not in Sent),",
-    "             or by conversation",
-    "/            find: only mail with a word in its name or subject",
-    "Ctrl-L       redraw the list",
-    "B or Esc     back to the main menu (Esc first clears a",
-    "             highlighted row)",
+    "One row per letter, newest first: who it is from (or to), the subject and",
+    "the date. \"new\" is a letter you have not opened; * marks rows for Erase or",
+    "Keep. A full Inbox drops its oldest read letter for each new one.",
     "",
-    "\"new\" marks mail you have not opened. Opening a message marks",
-    "it read; [U]nread in the message or on the list takes that back.",
-    "* marks a message for Erase or Kept. Kept mail is never removed",
-    "to make room, but still counts toward the mailbox's size.",
-    "By conversation groups mail with one person under one subject,",
-    "Re: and Fwd: aside, newest conversation first.",
-    "Sent shows where mail to another BBS stands under Delivery.",
-    "Mail from System is a notice from this BBS; it has no Reply.",
+    "Up/Down, Enter  read the highlighted letter, or type its number (05)",
+    "< >             previous / next page (PgUp/PgDn, Left/Right too)",
+    "C / D           write a letter / pick up or delete your unfinished one",
+    "S / V           your Sent / Kept letters; B there returns to the Inbox",
+    "M or Space      mark or unmark the highlighted letter",
+    "E               delete the marked letters, or the highlighted one",
+    "K               move marked or highlighted letters to Kept, or back",
+    "U               mark the highlighted letter unread, or read again",
+    "P               delete every read letter in the Inbox; unread ones stay",
+    "O               order: newest first, unread first, or by conversation",
+    "/               only letters with a word in the name or subject",
+    "Ctrl-L          draw the list again",
+    "B or Esc        back (Esc first clears a highlighted row)",
+    "",
+    "Deleting removes only your copy. Kept letters are never dropped to make",
+    "room. Sent shows how far mail to another BBS got.",
 ]
 
 
@@ -472,6 +487,11 @@ def _mail_order(db: Database, user: User) -> str:
 
 def _set_mail_order(db: Database, user: User, order: str) -> None:
     set_user_preference(db, user, _ORDER_PREFERENCE, order)
+
+
+def _letter_key(message: MailMessage) -> MailKey:
+    """Names this letter and no later one with its number (issue #1626)."""
+    return message.id, message.created_at
 
 
 @dataclass(frozen=True)
@@ -494,9 +514,9 @@ class _MailRow:
     receipt: str | None = None
 
     @property
-    def ids(self) -> list[int]:
+    def keys(self) -> list[MailKey]:
         """The letters this row acts on: every copy it stands for."""
-        return [copy.id for copy in self.copies] if self.copies else [self.message.id]
+        return [_letter_key(copy) for copy in self.copies or (self.message,)]
 
     @property
     def shown_subject(self) -> str:
@@ -561,16 +581,16 @@ def _mail_column_widths(
     if width < _TABLE_MIN_WIDTH:
         return None
     date_width = max([display_width(row.when) for row in rows] + [len("Date")])
-    # The two-column lead ("> " or "  "), two spaces between columns, and
-    # one column kept free: a row that reaches the last column makes many
-    # terminals wrap the cursor onto the next row.
+    # The two-column lead ("> " or "  ") and two spaces between columns,
+    # in `list_width`: the terminal less the last column, which a row that
+    # reached it would make many terminals wrap the cursor from.
     fixed = [ROW_NUMBER_WIDTH, date_width]
     if not sent:
         fixed.append(_MARKER_WIDTH)
     if show_status:
         fixed.append(_STATUS_WIDTH)
     gaps = 2 * (len(fixed) + 1)
-    available = width - 2 - sum(fixed) - gaps - 1
+    available = list_width(width) - 2 - sum(fixed) - gaps
     heading = "To" if sent else "From"
     name_width = min(
         max([display_width(_name_text(row)) for row in rows] + [len(heading)]),
@@ -657,10 +677,10 @@ def _mail_list_rows(
             # it is comes first; the message view shows the date.
             tag = marker or status
             # The name takes at most half the row, so the subject shows.
-            name = truncate_to_width(_name_text(row), max(8, (width - 1) // 2), ellipsis=ellipsis)
+            name = truncate_to_width(_name_text(row), max(8, list_width(width) // 2), ellipsis=ellipsis)
             lead = _MARK if is_marked else ""
             plain = truncate_to_width(
-                f"{lead}{number} {tag + ' ' if tag else ''}{name}: {row.shown_subject}", max(1, width - 1),
+                f"{lead}{number} {tag + ' ' if tag else ''}{name}: {row.shown_subject}", list_width(width),
                 ellipsis=ellipsis,
             )
             if index == highlighted:
@@ -1026,12 +1046,15 @@ class _MailboxScreen:
         elif char == "u" and not self.sent and self.highlighted is not None:
             await moved_on()
             row = self.rows[self.highlighted]
-            if row.message.is_read:
-                await self.lane.run(mark_unread, self.user, row.message)
-                announce(session, "Marked unread.", tone="muted")
-            else:
-                await self.lane.run(mark_read, self.user, row.message)
-                announce(session, "Marked read.", tone="muted")
+            try:
+                if row.message.is_read:
+                    await self.lane.run(mark_unread, self.user, row.message)
+                    announce(session, "Marked unread.", tone="muted")
+                else:
+                    await self.lane.run(mark_read, self.user, row.message)
+                    announce(session, "Marked read.", tone="muted")
+            except MailError:
+                announce(session, LETTER_GONE_NOTICE, tone="muted")
             await self._reload()
             await self._render()
         elif char == "o" and self.all_rows:
@@ -1144,7 +1167,7 @@ class _MailboxScreen:
         if not await prompt_yes_no(self.session, question, default=False):
             return
         deleted = await self.lane.run(
-            delete_letters, self.user, [mail_id for row in targets for mail_id in row.ids], sent=self.sent,
+            delete_letters, self.user, [key for row in targets for key in row.keys], sent=self.sent,
         )
         self.marked = set()
         if deleted and any(row.copies for row in targets):
@@ -1165,8 +1188,8 @@ class _MailboxScreen:
         ):
             return
         # The letters the count was of: one read since, elsewhere, stays.
-        ids = [row.message.id for row in self.all_rows if row.message.is_read]
-        deleted = await self.lane.run(delete_letters, self.user, ids, sent=False)
+        keys = [_letter_key(row.message) for row in self.all_rows if row.message.is_read]
+        deleted = await self.lane.run(delete_letters, self.user, keys, sent=False)
         self.marked = set()
         announce(self.session, f"Deleted {_count(deleted, 'read message')}.")
         await self._reload()
@@ -1178,7 +1201,7 @@ class _MailboxScreen:
         targets = self._targets()
         try:
             moved = await self.lane.run(
-                set_kept, self.user, [row.message.id for row in targets], kept=not self.kept,
+                set_kept, self.user, [_letter_key(row.message) for row in targets], kept=not self.kept,
             )
         except KeptFullError as exc:
             # Refused in place (issue #921), marks and all, so the caller
@@ -1492,7 +1515,8 @@ class _MailboxScreen:
         pages = (top + limit < len(self.rows), top > 0)
         above, below = self._frame(row_count=len(page_rows), pages=pages)
         roomy = self._roomy()
-        rule = colored(("─" if self.unicode_style else "-") * min(width, 78), fg_color=RULE_COLOR)
+        # As wide as the rows, which fill the terminal less its last column.
+        rule = list_rule(width, unicode_style=self.unicode_style)
         lines = [above]
         if roomy:
             lines.append("")
@@ -1541,10 +1565,12 @@ async def _message_view(
     unicode_style: bool = False,
     collapsed: bool = False,
     copies: list[MailMessage] | None = None,
+    decoded: bool = False,
 ) -> tuple[str, list[str], list[str]]:
     """The title, the header rows (From or To, Date, any identity warning)
     and the body rows of one message, for `show_detail` to draw a page at a
-    time (issue #679: a long message used to scroll its own header away)."""
+    time (issue #679: a long message used to scroll its own header away).
+    `decoded` shows the body ROT-13 decoded (issue #1473)."""
     mailbox = "Sent" if to_label is not None else ("Kept" if message.kept_at is not None else "Inbox")
     with entered(session, mailbox):
         title = screen_title(
@@ -1620,7 +1646,8 @@ async def _message_view(
     preamble.extend(ref_rows(await open_refs(lane, user, refs), accent=accent))
     body_mode = await lane.run(_mail_body_mode, user)
     truecolor = await lane.run(lambda db: effective_truecolor(session, db, user))
-    body_rows = post_body_rows(message.body, session.terminal_width, body_mode, truecolor=truecolor, layout="lines")
+    body = rot13(message.body) if decoded else message.body
+    body_rows = post_body_rows(body, session.terminal_width, body_mode, truecolor=truecolor, layout="lines")
     return title, preamble, body_rows
 
 
@@ -1743,16 +1770,20 @@ async def _show_message(
     page: int,
     copies: list[MailMessage] | None = None,
     help_about: str | None = None,
+    action_help: dict[str, str] | None = None,
+    decoded: bool = False,
 ) -> tuple[str, int]:
     """One message on `show_detail`: returns the action key and the page
     it was pressed on. `copies` are the Sent copies of a letter to several
-    people (issue #827). `help_about` is the sentence its help opens with."""
+    people (issue #827). `help_about` is the sentence its help opens with,
+    `action_help` what each of `actions`' keys does.
+    `decoded` shows the body ROT-13 decoded (issue #1473)."""
     unicode_style = await lane.run(unicode_style_enabled, user)
     title, preamble, body_rows = await _message_view(
         session, lane, user, message=message, to_label=to_label,
         unicode_style=unicode_style,
         collapsed=await lane.run(breadcrumb_collapsed_enabled, user),
-        copies=copies,
+        copies=copies, decoded=decoded,
     )
     return await show_detail(
         session,
@@ -1766,6 +1797,10 @@ async def _show_message(
         message="\r\n".join(take_notices(session)) or None,
         help_title="Reading a letter",
         help_about=help_about,
+        help_entries=(
+            [MenuEntry(label=label, brief=action_help.get(key, "")) for key, label in actions]
+            if action_help else None
+        ),
     )
 
 
@@ -1835,13 +1870,20 @@ async def _show_inbox_message(
     session: Session, lane: DatabaseLane, user: User, message: MailMessage,
     *, link_context: LinkContext | None = None, transfers: TransferGrants | None = None,
 ) -> None:
-    message = await lane.run(mark_read, user, message)
+    try:
+        message = await lane.run(mark_read, user, message)
+    except MailError:
+        announce(session, LETTER_GONE_NOTICE, tone="muted")
+        return
     # Issue #830: `[G]et file` downloads a file the letter points at.
     refs = await lane.run(_letter_file_refs, message)
     block_target = await lane.run(_block_target, user, message)
     # Issue #827: a copy of a letter to several people answers them all.
     reply_all = await lane.run(_reply_all_entries, user, message)
     page = 0
+    # Issue #1473: the body shown ROT-13 decoded, a toggle on this view
+    # only. The letter itself is never changed.
+    decoded = False
     while True:
         # Mail the BBS sent has nobody to answer (issue #819): no Reply key,
         # and the view says why.
@@ -1858,6 +1900,7 @@ async def _show_inbox_message(
             # from, and back; Kept has its own limit (issue #921).
             ("k", menu_key("K", "ept: yes" if message.kept_at else "ept: no")),
             ("e", menu_key("E", "rase")),
+            ("d", menu_key("D", "ecode ROT-13: on") if decoded else menu_key("D", "ecode ROT-13: off")),
         ]
         if block_target is not None:
             # Issue #817: a toggle, labelled by what it will do.
@@ -1866,10 +1909,15 @@ async def _show_inbox_message(
         actions.append(("b", menu_key("B", "ack")))
         choice, page = await _show_message(
             session, lane, user, message, to_label=None, actions=actions, page=page,
-            help_about="A letter sent to you. Delete removes it from your mailbox; nothing reaches the sender.",
+            help_about="A letter to you: who sent it, when, and what it says. Opening it marked it read.",
+            action_help=_INBOX_LETTER_HELP,
+            decoded=decoded,
         )
         if choice == "b":
             return
+        if choice == "d":
+            decoded = not decoded
+            continue
         if choice == "s":
             text, tone = await lane.run(toggle_block, user, block_target)
             announce(session, text, tone=tone)
@@ -1895,23 +1943,34 @@ async def _show_inbox_message(
         if choice == "k":
             keep = message.kept_at is None
             try:
-                await lane.run(set_kept, user, [message.id], kept=keep)
+                moved = await lane.run(set_kept, user, [_letter_key(message)], kept=keep)
             except KeptFullError as exc:
                 # Refused in place (issue #921): the letter stays open.
                 announce(session, str(exc), tone="error")
                 continue
+            if not moved:
+                announce(session, LETTER_GONE_NOTICE, tone="muted")
+                return
             announce(session, "Moved to Kept." if keep else "Moved back to the Inbox.", tone="muted")
             return
         if choice == "u":
             # Opening a message is what marks it read; this takes that back
             # (issue #810), and the list shows it "new" again.
-            await lane.run(mark_unread, user, message)
+            try:
+                await lane.run(mark_unread, user, message)
+            except MailError:
+                announce(session, LETTER_GONE_NOTICE, tone="muted")
+                return
             announce(session, "Marked unread.", tone="muted")
             return
         if choice == "e":
             if not await prompt_yes_no(session, "Delete this message?", default=False):
                 continue
-            await lane.run(delete_for_recipient, user, message)
+            try:
+                await lane.run(delete_for_recipient, user, message)
+            except MailError:
+                announce(session, LETTER_GONE_NOTICE, tone="muted")
+                return
             announce(session, "Message deleted.")
             return
         if message.from_system:
@@ -1993,9 +2052,36 @@ async def _picker_style(lane: DatabaseLane, user: User) -> dict:
 # copied. Who it goes to is checked at Send.
 
 
-def _file_rows(files: list[FileRef], *, accent: int, to_another_bbs: bool) -> list[str]:
+FLAVOUR_KEY = "f"
+_FLAVOUR_MEANING = {
+    NORMAL: "direct when the nodelist allows, else via the hub",
+    CRASH: "this BBS calls the destination directly, now; never via the hub",
+    HOLD: "waits for the destination to call this BBS",
+}
+
+
+def _netmail_rows(recipient_text: str | None, flavour: str, *, accent: int) -> list[str]:
+    """A netmail's Flavour line on the review screen (issue #1471)."""
+    if not is_ftn_recipient(recipient_text):
+        return []
+    return [colored("Flavour: ", fg_color=MUTED_COLOR) + colored(FLAVOUR_LABELS[flavour], fg_color=accent)
+            + colored(f" -- {_FLAVOUR_MEANING[flavour]}", fg_color=MUTED_COLOR)]
+
+
+def _netmail_actions(recipient_text: str | None) -> list[tuple[str, str, str | None]]:
+    if not is_ftn_recipient(recipient_text):
+        return []
+    return [(FLAVOUR_KEY, menu_key("F", "lavour"), "Normal, Crash or Hold: how urgently the netmail goes")]
+
+
+def _file_rows(files: list[FileRef], *, accent: int, to_another_bbs: bool, as_attach: bool = False) -> list[str]:
     rows = attached_rows(files, accent=accent)
-    if files and to_another_bbs:
+    if files and as_attach:
+        rows.append(colored(
+            "The files go with the netmail (file attach). On the network its subject is their names.",
+            fg_color=MUTED_COLOR,
+        ))
+    elif files and to_another_bbs:
         rows.append(colored(
             "Someone on another BBS gets each file's name, size and file area as text at the end of the "
             "letter, not a download.",
@@ -2240,6 +2326,10 @@ async def blocked_senders_screen(
             stable_id_of=lambda row: row.block.id,
             description_of=lambda row: row.where,
             title="Blocked people",
+            help_about=(
+                "Everyone you block, and where they are. Their mail and live messages do not reach you, "
+                "and they are told you do not accept them. Mail already in your Inbox stays."
+            ),
             empty_message=(
                 "You block no one. Mail and live messages from anyone reach you." if actor is None
                 else f"{sanitize_text(user.username)} blocks no one."
@@ -2293,7 +2383,8 @@ async def _show_sent_message(
     while True:
         choice, page = await _show_message(
             session, lane, user, message, to_label=to_label, actions=actions, page=page,
-            help_about="A letter you sent. Delete removes your copy only; the recipient keeps theirs.",
+            help_about="A letter you sent, and how far it got when it went to another BBS.",
+            action_help=_SENT_LETTER_HELP,
         )
         if choice == "b":
             return
@@ -2311,7 +2402,11 @@ async def _show_sent_message(
             continue
         if not await prompt_yes_no(session, "Delete this message?", default=False):
             continue
-        await lane.run(delete_for_sender, user, message)
+        try:
+            await lane.run(delete_for_sender, user, message)
+        except MailError:
+            announce(session, LETTER_GONE_NOTICE, tone="muted")
+            return
         announce(session, "Message deleted.")
         return
 
@@ -2348,9 +2443,10 @@ async def _show_sent_group(
         choice, page = await _show_message(
             session, lane, user, message, to_label=to_label, actions=actions, page=page, copies=copies,
             help_about=(
-                "A letter you sent to several people, shown once for all its copies. "
-                "Delete removes every copy from Sent; the recipients keep theirs."
+                "A letter you sent to several people, shown once for all its copies, "
+                "with how far each copy to another BBS got."
             ),
+            action_help={**_SENT_LETTER_HELP, "e": "Delete every copy in Sent; they keep theirs"},
         )
         if choice == "b":
             return
@@ -2387,7 +2483,7 @@ async def _show_sent_group(
         question = f"Delete this message? It goes from Sent for all {len(copies)} recipients."
         if not await prompt_yes_no(session, question, default=False):
             continue
-        await lane.run(delete_letters, user, [copy.id for copy in copies], sent=True)
+        await lane.run(delete_letters, user, [_letter_key(copy) for copy in copies], sent=True)
         announce(session, "Message deleted.")
         return
 
@@ -2786,12 +2882,15 @@ async def write_to_all_callers(
             continue
         if action is ReviewAction.EDIT_BODY:
             keep_fields()
-            revised = await _compose_mail_body(
-                session, lane, user, initial_text=body, header=editor_header(), draft_path=draft_path,
-            )
+            with draft_under_review(draft_path):
+                revised = await _compose_mail_body(
+                    session, lane, user, initial_text=body, header=editor_header(), draft_path=draft_path,
+                    revising=True,
+                )
+                left = revised is None and draft_path.exists()
             if revised is not None:
                 body = revised
-            elif draft_path.exists():
+            elif left:
                 announce(session, kept_notice, tone="muted")
                 return False
             else:
@@ -3081,6 +3180,7 @@ async def _compose_mail(
     # from it once is refused if its draft is sent again.
     group_id = resumed.group_id if resumed is not None and resumed.group_id else new_mail_group_id()
     files: list[FileRef] = resumed.files if resumed is not None else list(prefill_files or [])
+    flavour = resumed.flavour if resumed is not None else NORMAL  # a netmail's (issue #1471)
     if resumed is not None and resumed.reply_address is not None:
         prefill_link_address, prefill_recipient = resumed.reply_address, None
     elif resumed is not None and resumed.recipient_text is not None:
@@ -3198,9 +3298,18 @@ async def _compose_mail(
             draft_path,
             {
                 "to": recipient_text, "reply_address": reply_address, "subject": subject, "group": group_id,
-                **_files_field(files),
+                **_files_field(files), **({"flavour": flavour} if flavour != NORMAL else {}),
             },
         )
+
+    async def send_letter(job: Callable[[Database], None]) -> None:
+        # Sent and no longer a draft in one lane job (issue #1624): a caller
+        # whose connection drops meanwhile is not offered a letter that went.
+        def _send(db: Database) -> None:
+            job(db)
+            _forget_letter(draft_path)
+
+        await lane.run(_send)
 
     keep_fields()
     # A reply starts on the quote, with the cursor under it (issue #675); a
@@ -3246,7 +3355,8 @@ async def _compose_mail(
             reply_address is not None or any("@" in entry for entry in split_recipients(recipient_text))
         )) or is_ftn_recipient(recipient_text)
         too_long = _too_long_to_send(subject, body)
-        if too_long is None and files and to_another_bbs:
+        if too_long is None and files and to_another_bbs and not (
+                is_ftn_recipient(recipient_text) and may_attach_files(user)):
             # A letter to another BBS ends with a line naming each file
             # (issue #830), which counts toward its length there.
             too_long = _file_lines_too_long(await lane.run(body_with_link_text, body, files))
@@ -3273,9 +3383,18 @@ async def _compose_mail(
                 # Previewed as its reader will see it, lines kept (issue #809).
                 body_mode=body_mode,
                 body_layout="lines",
-                extra_rows=_file_rows(files, accent=accent_color, to_another_bbs=to_another_bbs),
-                extra_actions=file_actions(files, noun="letter"),
+                extra_rows=[
+                    *_netmail_rows(recipient_text, flavour, accent=accent_color),
+                    *_file_rows(files, accent=accent_color, to_another_bbs=to_another_bbs,
+                                as_attach=is_ftn_recipient(recipient_text) and may_attach_files(user)),
+                ],
+                extra_actions=[*file_actions(files, noun="letter"), *_netmail_actions(recipient_text)],
             )
+        if action == FLAVOUR_KEY and is_ftn_recipient(recipient_text):
+            # A toggle toggles (§3.5): Normal, Crash, Hold, and round again.
+            flavour = FLAVOURS[(FLAVOURS.index(flavour) + 1) % len(FLAVOURS)]
+            keep_fields()
+            continue
         if isinstance(action, str):
             with entered(session, title):
                 files = await change_attached_files(
@@ -3303,22 +3422,24 @@ async def _compose_mail(
             if edited != recipient_label:
                 reply_address = None
                 recipient_text, recipient_label = await settle_recipient(edited)
+                keep_fields()
             continue
         if action is ReviewAction.EDIT_SUBJECT:
             subject = await read_subject(
                 session, max_bytes=MAX_MAIL_SUBJECT_BYTES, current=subject, place=review_places.get("u"),
             )
+            keep_fields()
             continue
         if action is ReviewAction.EDIT_BODY:
-            # A letter kept from here keeps the To and Subject review
-            # changed, not the ones it was started with.
-            keep_fields()
-            revised = await _compose_mail_body(
-                session, lane, user, initial_text=body, header=editor_header(), draft_path=draft_path,
-            )
+            with draft_under_review(draft_path):
+                revised = await _compose_mail_body(
+                    session, lane, user, initial_text=body, header=editor_header(), draft_path=draft_path,
+                    revising=True,
+                )
+                left = revised is None and draft_path.exists()
             if revised is not None:
                 body = revised
-            elif draft_path.exists():
+            elif left:
                 # "Keep draft & exit" or /exit while revising: the whole
                 # letter is kept for later, as on a board (issue #149).
                 announce(session, kept_notice, tone="muted")
@@ -3346,14 +3467,17 @@ async def _compose_mail(
                 if problem is not None:
                     announce(session, problem, tone="error")
                     continue
+            # The SysOp's files go with the netmail (issue #1470); anyone
+            # else's are named in text, as for a letter to another BBS.
+            attach = files if may_attach_files(user) else []
             try:
-                ftn_body = await lane.run(body_with_link_text, body, files)
-                await lane.run(send_netmail, user, recipient_text, subject, ftn_body)
+                ftn_body = body if attach else await lane.run(body_with_link_text, body, files)
+                await send_letter(lambda db: send_netmail(db, user, recipient_text, subject, ftn_body,
+                                                          flavour=flavour, attach=attach))
             except MailError as exc:
                 announce(session, f"Could not send: {exc}", tone="error")
                 continue
-            _forget_letter(draft_path)
-            announce(session, "Netmail queued. It goes out with this BBS's next call to its hub.")
+            announce(session, await lane.run(sent_outcome, recipient_text, flavour, len(attach)))
             return True
 
         if link_enabled and (reply_address is not None or "@" in recipient_text):
@@ -3384,16 +3508,14 @@ async def _compose_mail(
             try:
                 # Files go to another BBS as text only (issue #830).
                 link_body = await lane.run(body_with_link_text, body, files)
-                await lane.run(
-                    compose_link_message, user, technical_recipient, subject, link_body,
-                    node_identity=link_context.node_identity,
-                )
+                await send_letter(lambda db: compose_link_message(
+                    db, user, technical_recipient, subject, link_body, node_identity=link_context.node_identity,
+                ))
             except (LinkMailError, MailError) as exc:
                 announce(session, f"Could not send: {exc}", tone="error")
                 continue
             if resend_of:
                 await lane.run(record_resend, user, list(resend_of), [technical_recipient])
-            _forget_letter(draft_path)
             announce(session, "Message sent.")
             return True
 
@@ -3403,7 +3525,7 @@ async def _compose_mail(
             announce(session, f"Could not send: no such user {recipient_text!r}.", tone="error")
             continue
         try:
-            await lane.run(lambda db: send_mail(db, user, recipient, subject, body, files=files))
+            await send_letter(lambda db: send_mail(db, user, recipient, subject, body, files=files))
         except MailboxFullError:
             announce(session, f"{recipient.username}'s mailbox is full and cannot accept new mail right now.", tone="error")
             continue
@@ -3412,7 +3534,6 @@ async def _compose_mail(
             continue
         # Issue #823: a recipient online now hears of it now.
         nudge(recipient.username)
-        _forget_letter(draft_path)
         announce(session, "Message sent.")
         return True
 
@@ -3432,6 +3553,8 @@ class _LetterDraft:
     group_id: str | None = None
     # The files it points at (issue #830).
     files: list[FileRef] = field(default_factory=list)
+    # A netmail's flavour (issue #1471).
+    flavour: str = NORMAL
 
 
 def _reply_key(message: MailMessage) -> str:
@@ -3517,6 +3640,7 @@ def _load_letter_draft(path: Path) -> _LetterDraft | None:
         subject=fields.get("subject"),
         group_id=fields.get("group") if isinstance(fields.get("group"), str) else None,
         files=_decode_files(fields.get("files")),
+        flavour=fields.get("flavour") if fields.get("flavour") in FLAVOURS else NORMAL,
     )
 
 
@@ -3933,6 +4057,7 @@ def _too_long_to_send(subject: str, body: str) -> str | None:
 async def _compose_mail_body(
     session: Session, lane: DatabaseLane, user: User, *, initial_text: str | None, draft_path: Path,
     cursor_at_end: bool = False, header: EditorHeader | None = None, start_at_top: bool = False,
+    revising: bool = False,
 ) -> str | None:
     """Enter or revise one mail body through the user's chosen editor.
 
@@ -3949,7 +4074,10 @@ async def _compose_mail_body(
     keep the text as it is typed and offer "Keep draft & exit" / `/exit`.
     Neither asks about a draft found there: `_compose_mail` has already
     offered it and passes it in as `initial_text`. `None` with the draft
-    still on disk means the letter was kept; without it, cancelled.
+    still on disk means the letter was kept; without it, cancelled. The
+    finished text stays there too (issue #1624), until the caller has sent
+    or stored it and deletes the draft. `revising`: `initial_text` is the
+    text the review screen holds (`edit_prose`).
 
     Pasted color is kept as pipe codes (issue #809), as on a board that
     allows color: mail shows it (`_mail_body_mode`).
@@ -3958,7 +4086,7 @@ async def _compose_mail_body(
         return await edit_prose(
             session, initial_text=initial_text, draft_path=draft_path, max_bytes=MAX_MAIL_BODY_BYTES,
             unicode_style=await lane.run(unicode_style_enabled, user), cursor_at_end=cursor_at_end,
-            header=header, offer_recovery=False, keep_pasted_color=True,
+            header=header, offer_recovery=False, keep_pasted_color=True, keep_draft=True, revising=revising,
         )
     return await edit_line_body(
         session,
@@ -3969,4 +4097,5 @@ async def _compose_mail_body(
         offer_recovery=False,
         keep_pasted_color=True,
         start_at=0 if start_at_top else None,
+        keep_draft=True,
     )

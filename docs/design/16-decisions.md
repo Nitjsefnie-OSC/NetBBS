@@ -74,6 +74,7 @@ Each decision lives in its own file under [`decisions/`](decisions/), named afte
 | #1105 | [a gated resource names its gates on entry](decisions/1105-a-gated-resource-names-its-gates-on-entry.md) | decided |
 | #1110 | [a SysOp corrects a caller's display name and birthdate](decisions/1110-a-sysop-corrects-a-callers-display-name-and.md) | decided |
 | #1111 | [renaming a username](decisions/1111-renaming-a-username.md) | decided |
+| #1154 | [the FTN round before the feature freeze](decisions/1154-ftn-round-before-the-freeze.md) | decided; stages A-E tracked in #1461 |
 | #1156 | [how an MRC sender's styled name is shown](decisions/1156-how-an-mrc-senders-styled-name-is-shown.md) | decided |
 | #1158 | [keys that work everywhere](decisions/1158-keys-that-work-everywhere.md) | decided |
 | #1165 | [public node pages on www.netbbs.org](decisions/1165-public-node-pages-on-www-netbbs-org.md) | decided |
@@ -86,7 +87,7 @@ Each decision lives in its own file under [`decisions/`](decisions/), named afte
 | #1302 | [audible chat bells](decisions/1302-audible-chat-bells.md) | decided |
 | #1308 | [Link Communities](decisions/1308-link-communities.md) | decided |
 | #1354 | [the New Year and clock changes in chat](decisions/1354-the-new-year-and-clock-changes-in-chat.md) | decided |
-| #1357 | [Link moderation: delegated moderators for linked boards and channels](decisions/1357-link-moderation-delegated-moderators-for-linked.md) | decided |
+| #1357 | [Link moderation: delegated moderators for linked boards and channels](decisions/1357-link-moderation-delegated-moderators-for-linked.md) | decided and built |
 | #1368 | [Link DMs: cross-node `/dm` direct chats](decisions/1368-link-dms-cross-node-dm-direct-chats.md) | decided and built |
 | #1372 | [private bot replies](decisions/1372-private-bot-replies.md) | decided |
 | #1373 | [titled block replies for bots](decisions/1373-titled-block-replies-for-bots.md) | decided |
@@ -100,7 +101,12 @@ Each decision lives in its own file under [`decisions/`](decisions/), named afte
 | #1382 | [a help-desk mode for Baud's model conversation](decisions/1382-a-help-desk-mode-for-baud.md) | decided |
 | #1391 | [the oneliner wall](decisions/1391-the-oneliner-wall.md) | decided |
 | #1394 | [splitting the design document by area](decisions/1394-splitting-the-design-document-by-area.md) | decided and built |
+| #1395 | [SysOp configuration presets](decisions/1395-sysop-configuration-presets.md) | decided |
 | #1443 | [real names on real-name echoes](decisions/1443-real-names-on-real-name-echoes.md) | decided and built |
+| #1453 | [verified names are frozen when a record is written](decisions/1453-verified-names-frozen-when-written.md) | decided and built |
+| #1528 | [removing trust anchors](decisions/1528-remove-trust-anchors.md) | decided and built |
+| #1560 | [quarter blocks per caller](decisions/1560-quarter-blocks-per-caller.md) | decided and built |
+| #1625 | [settings reach callers inside](decisions/1625-settings-reach-callers-inside.md) | decided and built |
 | — | [Staff edit a member's Profile](decisions/staff-edit-a-members-profile.md) | decided |
 | — | [SFTP over the SSH transport](decisions/sftp-over-the-ssh-transport.md) | declined |
 | — | [Deliberately deferred without active issue](decisions/deliberately-deferred-without-active-issue.md) | — |

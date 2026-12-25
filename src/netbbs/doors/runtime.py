@@ -32,12 +32,13 @@ from netbbs.doors.profiles import preflight, terminal_too_small
 from netbbs.net.color_depth_preference import effective_truecolor
 from netbbs.timeutil import resolve_display_preferences
 from netbbs.net.unicode_style_preference import unicode_style_enabled
+from netbbs.net.char_input import read_guarded_byte, refresh_enter_guard
 from netbbs.net.session import SessionClosedError, physical_terminal_width
 from netbbs.net.session_activity import records_activity
 from netbbs.net.shared_account import signed_in_without_credential
 from netbbs.guest_call import current_guest_call, discard_guest_call, new_guest_call
 from netbbs.moderation.log import record_action
-from netbbs.rendering.charset import CP437, UTF8, encode_text, input_codec
+from netbbs.rendering.charset import CP437, UTF8, encode_text, input_codec, without_quadrants
 
 _logger = logging.getLogger(__name__)
 DOOR_CPU_LIMIT_SECONDS = 300
@@ -125,6 +126,7 @@ def _write_door_info(db, workdir, session, player, war_dialer=False, session_lim
                      door_id=None, rehearsal=False, user_id=None):
     # `user_id` is a guest call's own door identity (issue #1075), never an
     # account's; otherwise the player's.
+    display_format, display_timezone = resolve_display_preferences(db)
     info = {"handle": player.username, "user_id": player.id if user_id is None else user_id,
             "terminal_width": physical_terminal_width(session), "terminal_height": session.terminal_height,
             "color_depth": (
@@ -136,9 +138,23 @@ def _write_door_info(db, workdir, session, player, war_dialer=False, session_lim
             # The caller's own display preference, so a door can match the
             # glyph style they already chose rather than guessing.
             "unicode_style": unicode_style_enabled(db, player),
+            # Issue #1557: what the caller's terminal can show, which the
+            # door's output is converted to. `unicode_style` is true on a
+            # CP437 terminal too, so it cannot say this. Added within
+            # door_api 5: older nodes omit it.
+            "charset": getattr(session, "output_charset", UTF8),
+            # Issue #1560: whether that terminal shows the quarter blocks
+            # (U+2596-U+259F). Never true for CP437 or ASCII. Added within
+            # door_api 5: older nodes omit it.
+            "quadrants": (getattr(session, "output_charset", UTF8) == UTF8
+                          and getattr(session, "quadrant_blocks", True)),
             "transport": getattr(session, "transport_name", "unknown"),
             # Node-wide, not per-caller: NetBBS has one display timezone.
-            "timezone": resolve_display_preferences(db)[1],
+            "timezone": display_timezone,
+            # Issue #1545: the node's combined date/time strftime format,
+            # already validated, so a door can show dates the way the node
+            # does. Added within door_api 5: older nodes omit it.
+            "datetime_format": display_format,
             # `node_fingerprint` is deliberately absent: the node's own Link
             # identity is not in the database, so supplying it would mean
             # threading the identity (or its directory and passphrase) down
@@ -218,6 +234,49 @@ def war_dialer_path_problem(door, world_path: Path | None) -> str | None:
     if world_path.exists() and not world_path.is_file():
         return f"War Dialer world path is not a file: {world_path}"
     return None
+
+
+#: The node's own Lunar Lander records directory, beside War Dialer's world
+#: (issue #1542). The door keeps one SQLite file there, `pilots.db`.
+LUNAR_LANDER_DIRNAME = "lunar_lander"
+LUNAR_LANDER_RECORDS = "pilots.db"
+
+
+def node_lunar_lander_dir(db_path: Path) -> Path:
+    """`<db path>.doors/lunar_lander/`: this node's pilot records, by construction.
+
+    Lunar Lander's own default is `data/` beside the script, which for the
+    bundled copy is inside the installed package: possibly read-only, and
+    replaced by every upgrade."""
+    node_path = Path(db_path).resolve()
+    return node_path.parent / (node_path.name + ".doors") / LUNAR_LANDER_DIRNAME
+
+
+def lunar_lander_records_dir(db, door) -> Path | None:
+    """Where a launch of `door` keeps Lunar Lander's records, or `None` when
+    `door` is not this install's own copy of Lunar Lander.
+
+    A profile's own `DOOR_LL_DATA_DIR` wins, as a profile's
+    `WAR_DIALER_DB_PATH` does; otherwise the node's own directory. A relative
+    override without an install directory would be relative to the temporary
+    node directory and lost at hang-up, so it is not honoured. `run_door`
+    hands the door this resolved path, never the profile's raw string."""
+    from netbbs.doors.bundled import launched_bundled_door
+
+    install_dir = door.profile.install_dir if door.profile else None
+    entry = launched_bundled_door(door.executable_path, tuple(door.args), install_dir)
+    if entry is None or entry.key != "lunar_lander":
+        return None
+    override = door.profile.environment.get("DOOR_LL_DATA_DIR") if door.profile else None
+    if override:
+        path = Path(override).expanduser()
+        if not path.is_absolute() and install_dir:
+            # The door resolves a relative path against its working
+            # directory, which a profile's install directory is.
+            path = Path(install_dir) / path
+        if path.is_absolute():
+            return path.resolve()
+    return node_lunar_lander_dir(db.path)
 
 
 #: Where a Voidrunner save lands, as resolved *by the node process*.
@@ -416,11 +475,15 @@ def record_voidrunner_save_dir(db) -> Path:
 _GUEST_SCORES_COPIED = 10000
 
 
-def _prepare_guest_sandbox(call, world_path, voidrunner_dir):
+def _prepare_guest_sandbox(call, world_path, voidrunner_dir, lunar_lander_dir=None):
     """Where a guest call plays the bundled doors (issue #1075): its own
     Voidrunner directory and its own copy of War Dialer's world, inside the
     call's directory and gone when the call ends. Returns `(voidrunner_dir,
-    world_path)` for the door's environment.
+    world_path, lunar_lander_dir)` for the door's environment.
+
+    Lunar Lander (issue #1542) is treated as War Dialer's world is: a guest
+    call gets its own copy of the node's pilot records, so it sees the real
+    best pilots and its own landings never reach them.
 
     Made once, at the call's first launch, and played from for the rest of
     it, so a guest who leaves a game and comes back finds it where they left
@@ -469,10 +532,35 @@ def _prepare_guest_sandbox(call, world_path, voidrunner_dir):
             finally:
                 source.close()
             os.replace(partial, sandbox_world)
-    return sandbox_voidrunner, sandbox_world
+    sandbox_lunar = None
+    if lunar_lander_dir is not None:
+        sandbox_lunar = doors / LUNAR_LANDER_DIRNAME
+        sandbox_lunar.mkdir(exist_ok=True)
+        records = sandbox_lunar / LUNAR_LANDER_RECORDS
+        source_path = Path(lunar_lander_dir) / LUNAR_LANDER_RECORDS
+        if not records.exists() and source_path.is_file() and not source_path.is_symlink():
+            partial = sandbox_lunar / (LUNAR_LANDER_RECORDS + ".copying")
+            partial.unlink(missing_ok=True)
+            try:
+                # Read-only, so a missing or moved file is never created here.
+                source = sqlite3.connect(source_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+                try:
+                    target = sqlite3.connect(str(partial))
+                    try:
+                        source.backup(target)
+                    finally:
+                        target.close()
+                finally:
+                    source.close()
+                os.replace(partial, records)
+            except sqlite3.Error as exc:
+                # The guest still flies, against empty records of its own.
+                _logger.warning("Lunar Lander records at %s could not be copied for a guest: %s", source_path, exc)
+                partial.unlink(missing_ok=True)
+    return sandbox_voidrunner, sandbox_world, sandbox_lunar
 
 
-def _door_environment(info_path, war_dialer_path=None, voidrunner_dir=None):
+def _door_environment(info_path, war_dialer_path=None, voidrunner_dir=None, lunar_lander_dir=None):
     env = {"NETBBS_DOOR_INFO": str(info_path)}
     try:
         env["USERPROFILE" if os.name == "nt" else "HOME"] = str(Path.home())
@@ -485,6 +573,9 @@ def _door_environment(info_path, war_dialer_path=None, voidrunner_dir=None):
         env["VOIDRUNNER_SAVE_DIR"] = str(voidrunner_dir)
     if war_dialer_path is not None:
         env["WAR_DIALER_DB_PATH"] = str(war_dialer_path)
+    if lunar_lander_dir is not None:
+        # Lunar Lander reads only `DOOR_*` variables (issue #1542).
+        env["DOOR_LL_DATA_DIR"] = str(lunar_lander_dir)
     return env
 
 
@@ -511,11 +602,15 @@ class DoorTerminal:
         return door == ("cp437" if self.charset == CP437 else "utf-8")
 
     async def read_byte(self):
+        # Through the same input layer as every BBS prompt (issue #1546):
+        # a byte some peek pushed back reaches the door rather than the
+        # prompt after it, and the Enter typed after the door list's
+        # two-digit choice is not the door's first key. Still raw bytes.
         if self._input_passes_through():
-            return await self.session.read_byte()
+            return await read_guarded_byte(self.session)
         door = "cp437" if self.encoding == "cp437" else "utf-8"
         while not self.pending:
-            value = await self.session.read_byte()
+            value = await read_guarded_byte(self.session)
             if value is not None:
                 self.pending.extend(self.decoder.decode(bytes([value])).encode(door, errors="replace"))
         return self.pending.popleft()
@@ -528,6 +623,11 @@ class DoorTerminal:
                 data = encode_text(data.decode("cp437"), self.charset)
         elif self.charset != UTF8:
             data = encode_text(self.output_decoder.decode(data), self.charset)
+        elif not getattr(self.session, "quadrant_blocks", True):
+            # Issue #1560: a UTF-8 terminal whose font has no quarter
+            # blocks gets the half blocks a CP437 one does. Only a UTF-8
+            # door can send them; a CP437 door has none to send.
+            data = without_quadrants(self.output_decoder.decode(data)).encode("utf-8")
         await self.session.write_raw(data)
 
 
@@ -539,7 +639,7 @@ async def _pump_input(session, endpoint):
                 await endpoint.write(bytes([value]))
     except SessionClosedError:
         return "caller_disconnected"
-    except (BrokenPipeError, ConnectionResetError):
+    except ConnectionError:
         return "door_exited"
 
 
@@ -668,6 +768,18 @@ def bundled_follows_resize(door) -> bool:
     install_dir = door.profile.install_dir if door.profile else None
     entry = launched_bundled_door(door.executable_path, tuple(door.args), install_dir)
     return bool(entry and entry.follows_resize)
+
+
+def door_cpu_seconds(door) -> int | None:
+    """The CPU ceiling for a launch of `door`: its profile's, else a bundled
+    door's own allowance when it launches this install's copy, else the
+    default. `None` means no ceiling (a profile's 0)."""
+    if door.profile:
+        return door.profile.cpu_seconds or None
+    from netbbs.doors.bundled import launched_bundled_door
+
+    entry = launched_bundled_door(door.executable_path, tuple(door.args), None)
+    return (entry.cpu_seconds if entry and entry.cpu_seconds else DOOR_CPU_LIMIT_SECONDS) or None
 
 
 def _republish_terminal_size(info_path, info, width, height):
@@ -957,6 +1069,7 @@ async def run_door(session, lane, door, player, *, wall_time_limit_seconds=None,
             # Small local lock operation; no await that could lose an acquired lease on cancellation.
             lease = NodeLease(root, identity, profile.max_sessions)
         voidrunner_dir = await lane.run(voidrunner_save_dir)
+        lunar_lander_dir = await lane.run(lunar_lander_records_dir, door)
         # Issue #1075: a session that signed in without a credential is one of
         # every anonymous caller sharing the guest account, and the bundled
         # doors key their saves on the account. Such a session plays them as
@@ -969,8 +1082,8 @@ async def run_door(session, lane, door, player, *, wall_time_limit_seconds=None,
             guest_call = current_guest_call()
             if guest_call is None:
                 guest_call = own_guest_call = new_guest_call()
-            voidrunner_dir, world_path = await asyncio.to_thread(
-                _prepare_guest_sandbox, guest_call, world_path, voidrunner_dir)
+            voidrunner_dir, world_path, lunar_lander_dir = await asyncio.to_thread(
+                _prepare_guest_sandbox, guest_call, world_path, voidrunner_dir, lunar_lander_dir)
             # Nothing a guest's game does is published through the outbound
             # hook either: it answers as a rehearsal (issue #520) does.
             rehearsal = True
@@ -981,7 +1094,7 @@ async def run_door(session, lane, door, player, *, wall_time_limit_seconds=None,
         info = json.loads(info_path.read_text(encoding="utf-8"))
         width = profile.width if profile and profile.width else physical_terminal_width(session)
         height = profile.height if profile and profile.height else session.terminal_height
-        env = _door_environment(info_path, world_path, voidrunner_dir)
+        env = _door_environment(info_path, world_path, voidrunner_dir, lunar_lander_dir)
         # Decided before the spawn, because the guard has to be in place before
         # there is a child to inherit it.
         vouched = (os.name == "posix" and bundled_follows_resize(door)
@@ -1029,6 +1142,12 @@ async def run_door(session, lane, door, player, *, wall_time_limit_seconds=None,
                     # A profile's own save directory is the account's, not
                     # this guest call's (issue #1075).
                     env["VOIDRUNNER_SAVE_DIR"] = str(voidrunner_dir)
+                if lunar_lander_dir is not None:
+                    # The resolved directory, not the profile's raw string: the
+                    # door does not expand `~`, and a relative path would land
+                    # in the temporary node directory, gone at hang-up. For a
+                    # guest call, its own copy rather than the profile's.
+                    env["DOOR_LL_DATA_DIR"] = str(lunar_lander_dir)
                 if world_path is not None:
                     # Keep a profile's relative path anchored to the server cwd,
                     # never the temporary node directory or installation directory.
@@ -1057,7 +1176,8 @@ async def run_door(session, lane, door, player, *, wall_time_limit_seconds=None,
                 # its first scheduler tick, and simply omitting the key would
                 # leave whatever soft limit this service inherited, which is not
                 # what the screen and the guide promise.
-                limits["RLIMIT_CPU"] = (profile.cpu_seconds if profile else DOOR_CPU_LIMIT_SECONDS) or None
+                # Without a profile, a bundled door may bring its own allowance.
+                limits["RLIMIT_CPU"] = (profile.cpu_seconds or None) if profile else door_cpu_seconds(door)
                 setup = {"pty": kind == "pty", "limits": limits}
                 argv = [sys.executable, "-I", str(Path(__file__).with_name("launcher.py")), json.dumps(setup), *argv]
             kwargs = {"start_new_session": True, "pass_fds": pass_fds} if os.name == "posix" else {}
@@ -1094,6 +1214,9 @@ async def run_door(session, lane, door, player, *, wall_time_limit_seconds=None,
                 resize_task = asyncio.create_task(_forward_resize(
                     session, proc, info_path, info, published=(width, height),
                     pty_fd=endpoint.fd if mode == "pty" else None, signal_door=mode == "signal"))
+        # The door list's Enter guard (issue #1546) counts from the door's
+        # first read, not from the choice: the launch can outlast it.
+        refresh_enter_guard(session)
         try:
             relay = asyncio.create_task(_relay(terminal, endpoint, proc, stop_grace))
             try:
@@ -1108,6 +1231,9 @@ async def run_door(session, lane, door, player, *, wall_time_limit_seconds=None,
                     relay.cancel()
                     await asyncio.gather(relay, return_exceptions=True)
             if reason == "door_exited":
+                if getattr(endpoint, "reset", None) is not None:
+                    _logger.info("door %r: the connection to the remote server broke off (%s); treated as the end of the door",
+                                 door.name, endpoint.reset)
                 if proc and proc.returncode is None:
                     try:
                         await asyncio.wait_for(_wait_leader(proc), timeout=2)

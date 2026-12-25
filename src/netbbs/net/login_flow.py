@@ -32,6 +32,8 @@ from typing import Any
 from netbbs.auth.renames import ended_session_notice
 from netbbs.auth.users import (
     MIN_REGISTRATION_PASSWORD_LENGTH,
+    PASSWORD_TOO_SHORT,
+    REGISTRATION_PASSWORD_TRIES,
     NEW_ACCOUNT_SENTINEL,
     SYSOP_LEVEL,
     AuthError,
@@ -76,7 +78,7 @@ from netbbs.net.session import (
 from netbbs.net.signup_text import pending_approval_notice, username_problem_line
 from netbbs.staff import approvers_away_line
 from netbbs.net.session_activity import set_root_activity
-from netbbs.net.session_registry import ActiveSessionRegistry
+from netbbs.net.session_registry import NOTICE_TIMEOUT_SECONDS, ActiveSessionRegistry
 from netbbs.net.shutdown import NodeControls, SequenceScheduler, format_remaining_seconds
 from netbbs.net.throttle import LoginThrottle
 
@@ -92,8 +94,10 @@ from netbbs.net.color_depth_preference import apply_color_depth, color_depth_ove
 from netbbs.welcome_letter import send_welcome_letter
 from netbbs.net.unicode_style_preference import (
     apply_charset_preference,
+    apply_quadrant_preference,
     charset_preference,
     charset_preference_ever_set,
+    quadrant_preference,
     set_charset_preference,
     unicode_style_enabled,
 )
@@ -148,7 +152,7 @@ _REVOCATION_CHECK_INTERVAL_SECONDS = 5.0
 # Bounds the watcher's own "you're disconnected" notice (GitHub issue
 # #29, reopened a third time) -- see _watch_for_account_revocation's
 # docstring for why this can't be allowed to block indefinitely.
-_REVOCATION_NOTICE_TIMEOUT_SECONDS = 1.0
+_REVOCATION_NOTICE_TIMEOUT_SECONDS = NOTICE_TIMEOUT_SECONDS
 
 
 class LoginOutcome(Enum):
@@ -239,6 +243,8 @@ async def handle_session(
     # Design doc §6.8: the node's FTN mailer and listener, for the console.
     ftn_mailer: Any = None,
     ftn_listener: Any = None,
+    # Issue #1481: the node's QWKnet mailer, for the console's poll now.
+    qwknet_mailer: Any = None,
     backup_identity_dir: Path | None = None,
     # Issue #475: this node's `netbbs.net.file_transfer.
     # TransferGrants`, or `None` on a node with no web listener --
@@ -349,6 +355,7 @@ async def handle_session(
         mrc_bridge=mrc_bridge,
         ftn_mailer=ftn_mailer,
         ftn_listener=ftn_listener,
+        qwknet_mailer=qwknet_mailer,
         chat_hub=hub,
         backup_identity_dir=backup_identity_dir,
         transfers=transfers,
@@ -794,6 +801,8 @@ async def _run_signed_in(
     # The caller's character set preference replaces what was detected at
     # connect time, from the first screen after login on (issue #929).
     apply_charset_preference(session, charset_preference(db, user))
+    # And whether its font has quarter blocks (issue #1560).
+    apply_quadrant_preference(session, quadrant_preference(db, user))
     # And their colour depth replaces the detected one (issue #1348).
     apply_color_depth(session, color_depth_override(db, user))
     # Paced art plays only for a caller who keeps animations on (issue #929).
@@ -1068,6 +1077,8 @@ async def handle_ssh_session(
     # Design doc §6.8: the node's FTN mailer and listener, for the console.
     ftn_mailer: Any = None,
     ftn_listener: Any = None,
+    # Issue #1481: the node's QWKnet mailer, for the console's poll now.
+    qwknet_mailer: Any = None,
     backup_identity_dir: Path | None = None,
     # Issue #475: this node's `netbbs.net.file_transfer.
     # TransferGrants`, or `None` on a node with no web listener --
@@ -1137,6 +1148,7 @@ async def handle_ssh_session(
         mrc_bridge=mrc_bridge,
         ftn_mailer=ftn_mailer,
         ftn_listener=ftn_listener,
+        qwknet_mailer=qwknet_mailer,
         chat_hub=hub,
         backup_identity_dir=backup_identity_dir,
         transfers=transfers,
@@ -1452,6 +1464,7 @@ async def _login(
 # fixable validation mistake gets this many tries in place before falling
 # back to the ordinary login prompt.
 _REGISTRATION_MAX_ATTEMPTS = 3
+_BACK_TO_LOGIN = "Returning you to the login prompt -- type 'new' again to retry signing up."
 
 
 class _SignupPending:
@@ -1472,13 +1485,34 @@ async def _offer_signup_retry(session: Session, attempt: int, max_attempts: int)
     if attempt < max_attempts:
         await session.write_line(colored("Let's try again.", fg_color=MUTED_COLOR))
         return True
-    await session.write_line(
-        colored(
-            "Returning you to the login prompt -- type 'new' again to retry signing up.",
-            fg_color=MUTED_COLOR,
-        )
-    )
+    await session.write_line(colored(_BACK_TO_LOGIN, fg_color=MUTED_COLOR))
     return False
+
+
+async def _choose_password(session: Session, *, idle_timeout: float) -> str | None:
+    """Ask for a new password until one is long enough and typed twice
+    alike (issue #1640). A slip costs only the password: it is reported
+    before anything else is asked, and the user name stays. `None`, with the
+    way back said, after `REGISTRATION_PASSWORD_TRIES`."""
+    for tries_left in reversed(range(REGISTRATION_PASSWORD_TRIES)):
+        await write_prompt(
+            session,
+            colored(
+                f"Password (min {MIN_REGISTRATION_PASSWORD_LENGTH} characters): ", fg_color=LABEL_COLOR, bold=True
+            ),
+        )
+        password = await asyncio.wait_for(session.read_line(echo=False), timeout=idle_timeout)
+        if len(password) < MIN_REGISTRATION_PASSWORD_LENGTH:
+            problem = PASSWORD_TOO_SHORT
+        else:
+            await write_prompt(session, colored("Confirm password: ", fg_color=LABEL_COLOR, bold=True))
+            if await asyncio.wait_for(session.read_line(echo=False), timeout=idle_timeout) == password:
+                return password
+            problem = "Passwords did not match."
+        again = " Choose a password again." if tries_left else ""
+        await session.write_line(colored(problem + again, fg_color=ERROR_COLOR))
+    await session.write_line(colored(_BACK_TO_LOGIN, fg_color=MUTED_COLOR))
+    return None
 
 
 async def _register_new_account(
@@ -1519,15 +1553,14 @@ async def _register_new_account(
     admin screen, if a SysOp adds it by hand).
 
     Retries in place, up to `_REGISTRATION_MAX_ATTEMPTS` times, on any of
-    the three *fixable* validation failures (password too short,
-    passwords didn't match, or the desired username is already taken) --
+    a *fixable* validation failure of the username (a password slip asks
+    only for the password again, see `_choose_password`) --
     dogfood follow-up to issue #156, which only fixed the message wording
     for a failure that used to always drop straight back to the login
     prompt. Typing the `new` sentinel at the login prompt is a
     deliberate, three-keystroke choice, not something a caller falls
-    into by accident -- a mistyped password or a username someone else
-    already has doesn't change that intent, so restarting this whole
-    username/password/confirm mini-workflow in place is the right
+    into by accident -- a username someone else already has doesn't
+    change that intent, so asking again in place is the right
     response, not ejecting them back to Username: on the first typo. A
     blank username (an explicit cancel) or an idle timeout (the caller
     left) still exit immediately regardless of which attempt this is --
@@ -1594,37 +1627,11 @@ async def _register_new_account(
                     return None
                 continue
 
-            await write_prompt(
-                session,
-                colored(
-                    f"Password (min {MIN_REGISTRATION_PASSWORD_LENGTH} characters): ",
-                    fg_color=LABEL_COLOR,
-                    bold=True,
-                )
-            )
-            password = await asyncio.wait_for(session.read_line(echo=False), timeout=idle_timeout)
-            await write_prompt(
-                session, colored("Confirm password: ", fg_color=LABEL_COLOR, bold=True)
-            )
-            confirm = await asyncio.wait_for(session.read_line(echo=False), timeout=idle_timeout)
+            password = await _choose_password(session, idle_timeout=idle_timeout)
         except asyncio.TimeoutError:
             return None
-
-        if len(password) < MIN_REGISTRATION_PASSWORD_LENGTH:
-            await session.write_line(
-                colored(
-                    f"Password must be at least {MIN_REGISTRATION_PASSWORD_LENGTH} characters.",
-                    fg_color=ERROR_COLOR,
-                )
-            )
-            if not await _offer_signup_retry(session, attempt, _REGISTRATION_MAX_ATTEMPTS):
-                return None
-            continue
-        if password != confirm:
-            await session.write_line(colored("Passwords did not match.", fg_color=ERROR_COLOR))
-            if not await _offer_signup_retry(session, attempt, _REGISTRATION_MAX_ATTEMPTS):
-                return None
-            continue
+        if password is None:
+            return None
 
         # Asked again: the name may have been registered, or a SysOp
         # renamed to look like it, while this caller typed passwords.

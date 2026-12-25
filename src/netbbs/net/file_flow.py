@@ -51,13 +51,13 @@ from __future__ import annotations
 
 import logging
 import weakref
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Awaitable, Callable
 
 from netbbs.activity import follow, is_following, record_file_area_seen, unfollow
-from netbbs.attestation import format_name_for_resource, meets_name_requirement
-from netbbs.auth.users import User, get_user_by_id
+from netbbs.attestation import format_stored_name_for_resource, meets_name_requirement
+from netbbs.auth.users import User, is_usable_sysop
 from netbbs.communities import (
     get_community,
     get_effective_name_requirement,
@@ -84,6 +84,7 @@ from netbbs.files import (
     set_file_pinned,
     upload_file_from_temp,
 )
+from netbbs.files.areas import current_file_area
 from netbbs.files.categories import (
     FileAreaCategory,
     get_category_by_id,
@@ -91,9 +92,10 @@ from netbbs.files.categories import (
     list_top_level_categories,
 )
 from netbbs.files.diz import MAX_DESCRIPTION_BYTES, MAX_DESCRIPTION_LINES, read_archive_description
-from netbbs.files.entries import count_listed_files, count_pending_files, count_visible_files
+from netbbs.files.entries import FileAreaGoneError, count_listed_files, count_pending_files, count_visible_files
 from netbbs.files.storage import new_incoming_temp_path
 from netbbs.file_refs import file_size_text
+from netbbs.permissions import InsufficientLevelError
 from netbbs.net.file_transfer import (
     DEFAULT_GRANT_TTL_SECONDS,
     DOWNLOAD,
@@ -130,6 +132,7 @@ from netbbs.net.chat_flow import NAME_GATE_NOTE
 from netbbs.net.node_theme import effective_accent_color_256, effective_header_color_256
 from netbbs.net.notices import announce, announce_styled, write_notices
 from netbbs.net.row_numbers import read_row_number, row_number_label, row_range_label
+from netbbs.net.live_access import Visit, area_refusal, visiting
 from netbbs.net.location import crumbs, entered
 from netbbs.net.picker import pick_item
 from netbbs.net.prose_editor import EditorHeader, edit_prose
@@ -166,6 +169,9 @@ from netbbs.rendering import (
     colored_truncate,
     cut_to_width,
     empty_state,
+    horizontal_rule,
+    list_rule,
+    list_width,
     menu_grid,
     menu_key,
     sanitize_text,
@@ -174,9 +180,10 @@ from netbbs.rendering import (
     visible_width,
 )
 from netbbs.sort_preferences import get_effective_sort_mode, set_sort_preference
+from netbbs.row_identity import still_exists
 from netbbs.storage.database import Database
 from netbbs.storage.execution import DatabaseLane
-from netbbs.timeutil import format_for_display, resolve_display_preferences
+from netbbs.timeutil import content_date_for_display, resolve_display_preferences
 
 
 _logger = logging.getLogger(__name__)
@@ -429,6 +436,7 @@ async def _browse_areas_in_category(
                 title=title,
                 own=True,
                 empty_message="No file areas are available to you yet.",
+                help_about=_AREA_LIST_HELP,
                 on_sort=on_sort_flat,
                 sort_label=_sort_label,
                 description_level=description_level,
@@ -485,6 +493,7 @@ async def _browse_areas_in_category(
             title=title,
             own=True,
             empty_message="No file areas are available to you yet.",
+            help_about=_AREA_LIST_HELP,
             description_level=description_level,
             redraw_in_place=redraw_in_place,
             unicode_style=unicode_style,
@@ -516,6 +525,13 @@ async def _browse_areas_in_category(
             await _show_area(session, lane, selected, user, link_context=link_context, transfers=transfers)
 
 
+# What the file area list shows, for its help screen.
+_AREA_LIST_HELP = (
+    "Pick a file area to see its files. A name in [brackets] is a category holding more areas. "
+    "\"needs verification\" means the area asks for a verified name or age before you take part."
+)
+
+
 def _format_size(size_bytes: int) -> str:
     """
     Human-readable file size, binary (KiB/MiB/GiB) units — matches what
@@ -525,8 +541,21 @@ def _format_size(size_bytes: int) -> str:
     return file_size_text(size_bytes)
 
 
-def _file_column_widths(terminal_width: int, *, uploader_need: int | None = None) -> tuple[int, int, int, int, int]:
-    """Returns (idx_w, name_w, size_w, date_w, uploader_w) for columnar file listing.
+# Below this width a file is a prose row ("[01] name -- size, uploader")
+# instead of columns (design doc §3.6, issue #1452), the width the board and
+# mail lists switch at.
+_TABLE_MIN_WIDTH = 60
+_FILENAME_MIN_WIDTH = 12
+# A prose row cuts the uploader only when it has this many columns left.
+_PROSE_UPLOADER_MIN_WIDTH = 6
+
+
+def _file_column_widths(
+    terminal_width: int, *, uploader_need: int | None = None
+) -> tuple[int, int, int, int, int] | None:
+    """Returns (idx_w, name_w, size_w, date_w, uploader_w) for columnar file
+    listing, or `None` when no readable table fits and the rows should be
+    prose instead (`_file_prose_row`).
 
     `uploader_need` is the widest uploader on the page. The uploader column
     takes only that much, up to its usual width, and the filename gets the
@@ -534,18 +563,78 @@ def _file_column_widths(terminal_width: int, *, uploader_need: int | None = None
     columns it had 18 against the uploader's 28, so
     "copperplate-minuscules-week1.png" lost its week and its extension
     beside an uploader column holding "Copperplate". A verified name in
-    `(=...=)` still gets the full width it had."""
-    idx_w = 4
+    `(=...=)` still gets the full width it had. Near the table's minimum
+    width the uploader gives way before the filename does."""
+    if terminal_width < _TABLE_MIN_WIDTH:
+        return None
+    # The index label: the cursor marker and "[01]".
+    idx_w = 5
     size_w = 9
     date_w = 16
     uploader_max = 16 if terminal_width < 80 else 28 + min(10, (terminal_width - 80) // 4)
     uploader_w = uploader_max if uploader_need is None else max(len("Uploader"), min(uploader_max, uploader_need))
-    # The row is the index label (five columns with its cursor marker),
-    # the other four cells and four single-space gutters.
-    name_w = terminal_width - (5 + size_w + date_w + uploader_w + 4)
-    if terminal_width < 80:
-        name_w = max(12, name_w - 1)
+    # The row is the index label, the other four cells and four
+    # single-space gutters, in `list_width`: the terminal less the last
+    # column, which a row that reached it would make many terminals wrap
+    # the cursor from. The column heading and the rules under it are as
+    # wide as the row.
+    room = list_width(terminal_width) - (idx_w + size_w + date_w + 4)
+    if room - uploader_w < _FILENAME_MIN_WIDTH:
+        uploader_w = max(len("Uploader"), room - _FILENAME_MIN_WIDTH)
+    name_w = room - uploader_w
+    if name_w < _FILENAME_MIN_WIDTH:
+        return None
     return idx_w, name_w, size_w, date_w, uploader_w
+
+
+def _file_prose_row(
+    idx_label: str,
+    name: str,
+    size: str,
+    uploader: str,
+    *,
+    width: int,
+    highlighted: bool,
+    accent: int | tuple[int, int, int],
+    ellipsis: str,
+) -> str:
+    """One file as prose fitted to `list_width(width)`, for a terminal too
+    narrow for the columns (issue #1452): the board and mail lists' prose
+    rows. The filename comes first and keeps its end (`cut_filename`); the
+    size follows, and the uploader takes what is left. The date goes, as
+    it does from a narrow board row."""
+    row_width = list_width(width)
+    lead = f"{idx_label} "
+    size_part = f" -- {size}"
+    name_room = row_width - visible_width(lead) - visible_width(size_part)
+    if visible_width(name) > name_room and name_room < _FILENAME_MIN_WIDTH:
+        # The name does not fit beside the size, and cutting it for the
+        # size would leave too little of it: the name alone.
+        size_part = ""
+        name_room = row_width - visible_width(lead)
+    name_cut = cut_filename(name, max(1, name_room), ellipsis=ellipsis)
+    uploader_room = row_width - visible_width(lead + name_cut + size_part) - len(", ")
+    uploader_cut = ""
+    # Whole when it fits; cut only when enough of it is left to read.
+    if uploader and uploader_room >= min(_PROSE_UPLOADER_MIN_WIDTH, visible_width(uploader)):
+        uploader_cut = (
+            uploader if visible_width(uploader) <= uploader_room
+            else colored_truncate([(strip_ansi(uploader), None)], uploader_room, ellipsis=ellipsis)
+        )
+    plain = lead + name_cut + size_part + (f", {strip_ansi(uploader_cut)}" if uploader_cut else "")
+    if visible_width(plain) > row_width:
+        # Narrower than even the index label: cut the row as it stands.
+        plain = cut_to_width(plain, row_width)
+        return colored(plain, reverse=True) if highlighted else plain
+    if highlighted:
+        # One reverse-video bar, as the table's cursor row is.
+        return colored(plain, reverse=True)
+    row = colored(idx_label, fg_color=MENU_KEY_COLOR) + " " + colored(name_cut, fg_color=accent)
+    if size_part:
+        row += " -- " + colored(size, fg_color=EMPHASIS_COLOR)
+    if uploader_cut:
+        row += ", " + _uploader_cell(uploader_cut)
+    return row
 
 
 def cut_filename(name: str, width: int, *, ellipsis: str = "...") -> str:
@@ -598,6 +687,7 @@ async def _render_area_page(
     can_pin: bool = False,
     can_keep: bool = False,
     following: bool | None = None,
+    can_hatch: bool = False,
     description_level: str = "off",
     redraw_in_place: bool = False,
     unicode_style: bool = False,
@@ -621,7 +711,7 @@ async def _render_area_page(
         session, page, can_write=can_write, can_describe=can_describe,
         describable_pending=describable_pending, show_transfer_hint=show_transfer_hint,
         show_remote_hint=show_remote_hint, can_pin=can_pin, can_keep=can_keep, following=following,
-        queue_count=queue_count,
+        queue_count=queue_count, can_hatch=can_hatch,
     )
     await session.write_line(
         f"\r\n{_menu_row(options, width=session.terminal_width, height=session.terminal_height, description_level=description_level)}"
@@ -651,6 +741,7 @@ def _area_page_menus(
     can_keep: bool = False,
     following: bool | None = None,
     queue_count: int = 0,
+    can_hatch: bool = False,
 ) -> tuple[list[MenuEntry], list[MenuEntry]]:
     """The listing's two menu rows, navigation and actions: what
     `_render_area_page` draws and what its help describes."""
@@ -719,6 +810,9 @@ def _area_page_menus(
         hints.append(MenuEntry(label=menu_key("O", "n top"), brief="Pin or unpin a file at the top"))
         if can_keep:
             hints.append(MenuEntry(label=menu_key("K", "eep"), brief="Keep a file from expiring, or stop"))
+    if can_hatch and n_files > 0:
+        # A SysOp's, in an area carrying an FTN file echo (issue #1476).
+        hints.append(MenuEntry(label=menu_key("H", "atch"), brief="Send a file into the file echo"))
     return options, hints
 
 
@@ -804,7 +898,15 @@ def _key_action(
         return ("follow", None, highlighted)
     if lowered == "q":
         return ("queue", None, highlighted)
+    if lowered == "h":
+        return ("hatch", None, highlighted)
     return None
+
+
+def _carries_file_echo(db: Database, area: FileArea) -> bool:
+    """Whether `area` carries an FTN file echo (issue #1476)."""
+    row = db.connection.execute("SELECT * FROM file_areas WHERE id = ?", (area.id,)).fetchone()
+    return row is not None and "ftn_file_echo" in row.keys() and bool(row["ftn_file_echo"])
 
 
 def _is_digit(char: str) -> bool:
@@ -987,6 +1089,50 @@ async def _read_file_choice(
     return action
 
 
+@dataclass(frozen=True)
+class _AreaRights:
+    """What a file area's screen offers one caller, by the settings stored now."""
+
+    can_write: bool
+    #: Whether this caller could edit *any* file's description here (issue
+    #: #463). The per-file "or it's your own upload" half is a comparison
+    #: against the page in hand.
+    can_edit_any_file: bool
+    #: Issue #678: a caller who may approve uploads here decides on them here,
+    #: not only a SysOp in the console.
+    can_approve: bool
+    name_requirement: str | None
+    #: The gates this area applies, named under its title (issue #1105), and
+    #: the ones this caller does not meet, such as the upload level (#1115).
+    gates: list
+    unmet: frozenset
+
+
+def _area_rights(db: Database, area: FileArea, user: User) -> _AreaRights:
+    def _holds(permission: BoardPermission) -> bool:
+        return has_permission(db, user, object_type="file_area", object_id=area.id, permission=permission)
+
+    name_requirement = get_effective_name_requirement(db, area)
+    return _AreaRights(
+        can_write=(
+            meets_write_gate(db, user, area)
+            and meets_resource_age(db, user, area)
+            and meets_name_requirement(db, user, name_requirement)
+        ),
+        can_edit_any_file=_holds(BoardPermission.EDIT),
+        can_approve=_holds(BoardPermission.APPROVE),
+        name_requirement=name_requirement,
+        gates=resource_gates(db, area),
+        unmet=unmet_gates(db, user, area),
+    )
+
+
+def _set_follow(db: Database, user: User, area: FileArea, following: bool) -> None:
+    if not still_exists(db, "file_area", area):
+        raise FileAreaGoneError("this file area no longer exists")
+    (follow if following else unfollow)(db, user, "file_area", area.id)
+
+
 @records_activity(lambda args: args["area"].name)
 async def _show_area(
     session: Session,
@@ -1000,11 +1146,23 @@ async def _show_area(
 ) -> None:
     """`area`'s screen, named after the area, so its transfers and the
     remote catalogue are under it in the breadcrumb (`netbbs.net.location`)."""
-    with entered(session, sanitize_text(area.name)):
-        await _area_screen(
-            session, lane, area, user,
-            initial_cursor=initial_cursor, link_context=link_context, transfers=transfers,
-        )
+    # A caller put out while inside (issue #1625) returns from here too, with
+    # the reason announced for the list they came from.
+    async with visiting(session, lane.path, lambda db: area_refusal(db, area, user)) as visit:
+        with entered(session, sanitize_text(area.name)):
+            try:
+                await _area_screen(
+                    session, lane, area, user, visit,
+                    initial_cursor=initial_cursor, link_context=link_context, transfers=transfers,
+                )
+            except FileAreaGoneError:
+                # As `netbbs.net.board_flow._show_board`.
+                announce(session, f"The file area {area.name!r} no longer exists.", tone="error")
+            except InsufficientLevelError:
+                # Refused between two looks at the area: an ordinary refusal,
+                # never a lost connection.
+                await lane.run(visit.check)
+                announce(session, f"You may no longer do that in {area.name}.", tone="error")
 
 
 async def _area_screen(
@@ -1012,6 +1170,7 @@ async def _area_screen(
     lane: DatabaseLane,
     area: FileArea,
     user: User,
+    visit: Visit,
     *,
     initial_cursor: tuple[str, str] | None = None,
     link_context: LinkContext | None = None,
@@ -1077,16 +1236,35 @@ async def _area_screen(
         announce(session, age_verification_refusal("This file area"), tone="error")
         return
     area_name = sanitize_text(area.name)
+
+    def _now(db: Database) -> tuple[FileArea, _AreaRights]:
+        visit.check(db)
+        current = current_file_area(db, area) or area
+        return current, _area_rights(db, current, user)
+
+    # It may have changed since the caller's list was read.
+    area, may = await lane.run(_now)
+
+    async def _look_again() -> bool:
+        """Go by the area as stored now (issue #1625): its settings, and what
+        this caller holds on it, can change while they are here. Asked after
+        each key and before each draw. Raises `PutOut` for one who may no
+        longer be here. Returns whether what the screen offers changed; one
+        who may no longer upload reads on."""
+        nonlocal area, may
+        before = may
+        area, may = await lane.run(_now)
+        return may != before
+
     # Where a jump's cursor starts, set by `_load` (issue #839).
     jump: dict[str, int | None] = {"highlight": None}
 
     def _load(
         db: Database,
-    ) -> tuple[FileEntryPage, str | None, bool, bool, str, bool, bool, bool, bool, bool, list[FileEntry]]:
-        # Bundled into one lane call: the page, the effective
-        # name_requirement, the can_write gate, whether this area is
+    ) -> tuple[FileEntryPage, bool, str, bool, bool, bool, bool, list[FileEntry]]:
+        # Bundled into one lane call: the page, whether this area is
         # actually Linked, and the menu-description preference all come
-        # from the same worker-thread pass rather than five round trips.
+        # from the same worker-thread pass rather than one round trip each.
         page = (
             list_files_page(db, area, user, after=initial_cursor, with_pinned=True) if initial_cursor
             else list_files_page(db, area, user, with_pinned=True)
@@ -1114,24 +1292,11 @@ async def _area_screen(
             jump["highlight"] = 0 if on_newest is None else on_newest
             if on_newest is not None:
                 page = newest
-        effective_name_requirement = get_effective_name_requirement(db, area)
-        can_write = (
-            meets_write_gate(db, user, area)
-            and meets_resource_age(db, user, area)
-            and meets_name_requirement(db, user, effective_name_requirement)
-        )
         return (
-            page, effective_name_requirement, can_write, is_area_linked(db, area),
+            page, is_area_linked(db, area),
             menu_description_level(db, user), redraw_in_place_enabled(db, user),
             unicode_style_enabled(db, user), breadcrumb_collapsed_enabled(db, user),
             effective_truecolor(session, db, user),
-            # Whether this caller could edit *any* file's description
-            # here (issue #463) -- the per-file "or it's your own
-            # upload" half is a pure comparison against the page in
-            # hand, so only the permission lookup needs the database.
-            has_permission(
-                db, user, object_type="file_area", object_id=area.id, permission=BoardPermission.EDIT
-            ),
             # What this caller has waiting for approval here. Fetched in
             # the same pass whether or not the listing turns out to be
             # empty, because both screens need it: `list_files_page`
@@ -1143,13 +1308,9 @@ async def _area_screen(
         )
 
     (
-        page, effective_name_requirement, can_write, area_linked, description_level, redraw_in_place,
-        unicode_style, collapsed, truecolor, can_edit_any_file, pending_uploads,
+        page, area_linked, description_level, redraw_in_place,
+        unicode_style, collapsed, truecolor, pending_uploads,
     ) = await lane.run(_load)
-    # The gates this area applies, named under its title (issue #1105).
-    area_gates = await lane.run(resource_gates, area)
-    # The ones this caller does not meet, such as the upload level (#1115).
-    area_unmet = await lane.run(unmet_gates, user, area)
 
     def _may_describe(entry: FileEntry) -> bool:
         """Whether this caller's save would actually be accepted for
@@ -1162,7 +1323,7 @@ async def _area_screen(
         their own file's description until a moderator approves it, and
         from then on only an EDIT holder may change what everyone is
         already reading."""
-        if can_edit_any_file:
+        if may.can_edit_any_file:
             return True
         if entry.uploader_user_id != user.id:
             return False
@@ -1193,14 +1354,11 @@ async def _area_screen(
 
     show_remote_hint = link_context is not None and area_linked
     follows = {"on": await lane.run(is_following, user, "file_area", area.id)}
-    # Issue #678: a caller who may approve uploads here decides on them
-    # here, not only a SysOp in the console.
-    can_approve = await lane.run(lambda db: has_permission(
-        db, user, object_type="file_area", object_id=area.id, permission=BoardPermission.APPROVE
-    ))
-
     async def _queue_count() -> int:
-        return await lane.run(count_pending_files, area) if can_approve else 0
+        return await lane.run(count_pending_files, area) if may.can_approve else 0
+
+    # [H]atch (issue #1476): a SysOp's, where the area carries a file echo.
+    can_hatch = is_usable_sysop(user) and await lane.run(_carries_file_echo, area)
 
     async def _open_queue() -> None:
         from netbbs.net.admin_moderation import _pending_files_screen
@@ -1210,12 +1368,12 @@ async def _area_screen(
     async def _menu_flags(current_page: FileEntryPage) -> dict:
         """What decides the listing's menus, for its render and its help."""
         return dict(
-            can_write=can_write, can_describe=_can_describe(current_page),
+            can_write=may.can_write, can_describe=_can_describe(current_page),
             describable_pending=bool(describable_pending),
             show_transfer_hint=transfers is not None,
-            show_remote_hint=show_remote_hint, can_pin=can_edit_any_file,
+            show_remote_hint=show_remote_hint, can_pin=may.can_edit_any_file,
             can_keep=_keep_offered(area, current_page), following=follows["on"],
-            queue_count=await _queue_count(),
+            queue_count=await _queue_count(), can_hatch=can_hatch,
         )
 
     async def _render_and_advance_cursor(current_page: FileEntryPage, highlighted: int | None = None) -> None:
@@ -1229,6 +1387,7 @@ async def _area_screen(
         again, with the cursor on the new file, so the "press [E] on the
         listing" the outcome says is something the caller can do."""
         nonlocal page, describable_pending
+        await _look_again()
         arrived = _take_arrival(session, area)
         if arrived is not None:
             page = await lane.run(list_files_page, area, user, with_pinned=True)
@@ -1240,11 +1399,11 @@ async def _area_screen(
             )
             _set_highlight(highlighted)
         await _render_area_page(
-            session, lane, area_name, current_page, name_requirement=effective_name_requirement,
+            session, lane, area_name, current_page, name_requirement=may.name_requirement,
             **await _menu_flags(current_page),
             description_level=description_level, redraw_in_place=redraw_in_place,
             unicode_style=unicode_style, collapsed=collapsed, truecolor=truecolor, highlighted=highlighted,
-            gates=area_gates, unmet=area_unmet,
+            gates=may.gates, unmet=may.unmet,
         )
         if current_page.entries:
             await lane.run(record_file_area_seen, user, area, current_page.entries[-1])
@@ -1264,7 +1423,7 @@ async def _area_screen(
         if kind == "recent":
             return page.has_newer
         if kind == "upload":
-            return can_write
+            return may.can_write
         # Gated on the same condition the hint is drawn under (issue
         # #475): on a transport that cannot carry Zmodem at all, `[D]`/`[U]`
         # already hand out browser links themselves, so `[W]` is not
@@ -1279,9 +1438,11 @@ async def _area_screen(
         if kind == "queue":
             return bool(await _queue_count())
         if kind == "pin":
-            return can_edit_any_file
+            return may.can_edit_any_file
         if kind == "keep":
-            return can_edit_any_file and _keep_offered(area, page)
+            return may.can_edit_any_file and _keep_offered(area, page)
+        if kind == "hatch":
+            return can_hatch and bool(page.entries)
         return True
 
     highlighted: int | None = None
@@ -1292,7 +1453,7 @@ async def _area_screen(
             unicode_style=unicode_style, collapsed=collapsed, header_color=header_color,
         node_name_gradient=session.node_name_gradient)
         await session.write_line(f"\r\n{heading}")
-        gates_note = _gates_note(session, area_gates, unicode_style=unicode_style, unmet=area_unmet)
+        gates_note = _gates_note(session, may.gates, unicode_style=unicode_style, unmet=may.unmet)
         if gates_note:
             await session.write_line(gates_note)
         state = empty_state(
@@ -1309,6 +1470,11 @@ async def _area_screen(
         while True:
             kind, target, new_h = await _read_file_choice(session, page, highlighted, _offered)
 
+            if kind not in ("none", "back") and await _look_again():
+                # Drawn again with what is offered now, instead of acting on
+                # what the old screen offered.
+                await _render_and_advance_cursor(page, highlighted=highlighted)
+                continue
             if kind == "highlight":
                 highlighted = new_h
                 await _render_and_advance_cursor(page, highlighted=highlighted)
@@ -1320,8 +1486,9 @@ async def _area_screen(
                 await show_menu_help(
                     session, "File area help", [*options, *hints],
                     about=(
-                        "The files in this area, newest first. Arrow keys move a highlight; "
-                        "Enter or a file's number downloads it."
+                        "The files in this area, any pinned on top, then oldest to newest: name, size, "
+                        "date, uploader, then the description. Enter or a file's number downloads it. "
+                        "In a moderated area an upload waits for approval before others see it."
                     ),
                     header_color=await lane.run(effective_header_color_256), unicode_style=unicode_style,
                 )
@@ -1373,14 +1540,14 @@ async def _area_screen(
             elif kind == "weblink":
                 await _transfer_link_screen(
                     session, lane, user, area, page,
-                    highlighted=highlighted, can_write=can_write, transfers=transfers,
+                    highlighted=highlighted, can_write=may.can_write, transfers=transfers,
                 )
                 await _render_and_advance_cursor(page, highlighted=highlighted)
                 continue
             elif kind == "describe":
                 described = await _handle_describe(
                     session, lane, area, user, _describe_candidates(page),
-                    highlighted=highlighted, can_edit_any_file=can_edit_any_file,
+                    highlighted=highlighted, can_edit_any_file=may.can_edit_any_file,
                     area_linked=area_linked,
                 )
                 # Only the listing's own rows go back into the loop's
@@ -1440,12 +1607,25 @@ async def _area_screen(
                 # caller is back on the page they left (Codex review on #796).
                 await _render_and_advance_cursor(page, highlighted=highlighted)
                 continue
+            elif kind == "hatch":
+                entry = await _choose_entry(
+                    session, lane, user, page,
+                    highlighted=highlighted,
+                    title=f"Hatch a file from {area_name}",
+                    empty_message="No files to hatch.",
+                    description_of=_download_choice_description,
+                )
+                if entry is not None:
+                    from netbbs.net.ftn_console import hatch_action  # netbbs.net.ftn_console is the SysOp side
+
+                    await hatch_action(session, lane, user, entry)
+                await _render_and_advance_cursor(page, highlighted=highlighted)
+                continue
             elif kind == "follow":
+                await lane.run(_set_follow, user, area, not follows["on"])
                 if follows["on"]:
-                    await lane.run(unfollow, user, "file_area", area.id)
                     announce(session, "No longer following this file area.", tone="muted")
                 else:
-                    await lane.run(follow, user, "file_area", area.id)
                     announce(session, "Following this file area: New scan lists it first.")
                 follows["on"] = not follows["on"]
                 await _render_and_advance_cursor(page, highlighted=highlighted)
@@ -1510,14 +1690,6 @@ async def _area_screen(
     # the empty state, into the area list's redraw, so the screen flashed
     # and vanished before it could be read.
 
-    hints = []
-    if can_write:
-        hints.append(
-            MenuEntry(
-                label=menu_key("U", "pload"),
-                brief="Send a file via Zmodem" if supports_zmodem(session) else "Send a file from your browser",
-            )
-        )
     after_upload = []
     if transfers is not None and supports_zmodem(session):
         # The same key the listing offers (Codex review): an empty area
@@ -1539,6 +1711,14 @@ async def _area_screen(
     queued = await _queue_count()
 
     def _empty_hints() -> list[MenuEntry]:
+        hints = []
+        if may.can_write:
+            hints.append(
+                MenuEntry(
+                    label=menu_key("U", "pload"),
+                    brief="Send a file via Zmodem" if supports_zmodem(session) else "Send a file from your browser",
+                )
+            )
         # An empty area can be followed too, to be told of its first file
         # (Codex review on #788).
         follow_entry = (
@@ -1584,13 +1764,14 @@ async def _area_screen(
         died of a RecursionError. What an upload announced shows above the
         prompt, and [E] offers an upload of the caller's that now waits."""
         nonlocal describable_pending, queued
+        await _look_again()
         if (await lane.run(count_visible_files, area))[0]:
             return False
         pending_uploads = await lane.run(lambda db: list_pending_files(db, area, requesting_user=user))
         describable_pending = [entry for entry in pending_uploads if _may_describe(entry)]
         queued = await _queue_count()
         await session.write_line(f"\r\n{heading}")
-        gates_note = _gates_note(session, area_gates, unicode_style=unicode_style, unmet=area_unmet)
+        gates_note = _gates_note(session, may.gates, unicode_style=unicode_style, unmet=may.unmet)
         if gates_note:
             await session.write_line(gates_note)
         await session.write_line(f"\r\n{state}")
@@ -1611,16 +1792,16 @@ async def _area_screen(
         if choice == "b":
             await session.write_line("")
             return
-        if choice == REDRAW_KEY:
+        if await _look_again() or choice == REDRAW_KEY:
             # Ctrl-L looks again (issue #842), which is also what the
             # browser page sends once an upload finishes: the area's first
             # file used to arrive while this screen went on saying it had
-            # none.
+            # none. The same when what this caller may do here has changed.
             if await _still_empty():
                 continue
             await _show_area(session, lane, area, user, link_context=link_context, transfers=transfers)
             return
-        if choice == "u" and can_write:
+        if choice == "u" and may.can_write:
             await session.write_line("")
             if await _handle_upload(
                 session, lane, area, user, link_context=link_context, transfers=transfers
@@ -1639,7 +1820,7 @@ async def _area_screen(
             await _transfer_link_screen(
                 session, lane, user, area,
                 FileEntryPage(entries=[], has_older=False, has_newer=False),
-                highlighted=None, can_write=can_write, transfers=transfers,
+                highlighted=None, can_write=may.can_write, transfers=transfers,
             )
             # Back to this area, not the list above it (issue #842): an
             # upload link says "press Ctrl-L here to see it", and "here"
@@ -1656,7 +1837,7 @@ async def _area_screen(
                 session, lane, area, user,
                 FileEntryPage(entries=describable_pending, has_older=False, has_newer=False),
                 highlighted=None,
-                can_edit_any_file=can_edit_any_file, area_linked=area_linked,
+                can_edit_any_file=may.can_edit_any_file, area_linked=area_linked,
             )
             return
         if choice == "l" and show_remote_hint:
@@ -1695,11 +1876,10 @@ async def _area_screen(
             return
         if choice == "f":
             await session.write_line("")
+            await lane.run(_set_follow, user, area, not follows["on"])
             if follows["on"]:
-                await lane.run(unfollow, user, "file_area", area.id)
                 announce(session, "No longer following this file area.", tone="muted")
             else:
-                await lane.run(follow, user, "file_area", area.id)
                 announce(session, "Following this file area: New scan lists it first.")
             follows["on"] = not follows["on"]
             # The bar again, so its label says what [F] now does.
@@ -1793,6 +1973,11 @@ async def _remote_catalogue(
         title=f"Remote catalogue: {sanitize_text(area.name)}",
         own=True,
         empty_message="No remote catalogue entries.",
+        help_about=(
+            "Files other nodes offer in this Linked area. [LOCAL] is already in the area's list. "
+            "Picking a [REMOTE] one asks, then fetches it here for everyone in the area. "
+            "[IDENTITY CHANGED]: that node's key is not the one this node knew."
+        ),
         description_level=await lane.run(menu_description_level, user),
         redraw_in_place=redraw_in_place,
         unicode_style=unicode_style,
@@ -1975,21 +2160,23 @@ async def _fetch_remote_file(
 
 
 def _uploader_display_name(db: Database, entry, *, name_requirement: str | None) -> str:
-    """The uploader label to render for one file entry (design doc §18)
-    -- mirrors `netbbs.net.board_flow._author_display_name`
-    exactly: only looks up the live account when the area actually
-    requires `verified_and_displayed` names, otherwise renders the
-    plain historical `uploader_label` unchanged, for the identical
-    reason (a mutable `display_name` must not retroactively rewrite an
-    already-uploaded entry's attribution). Still `db`-first, unchanged
-    -- see this module's own docstring for why. A fetched Link file's
-    `remote@<origin-fingerprint>` label is presented by the origin
-    node's current friendly identity, exactly as a carried post's
-    author is."""
-    if name_requirement == "verified_and_displayed":
-        uploader = get_user_by_id(db, entry.uploader_user_id)
-        if uploader is not None:
-            return format_name_for_resource(db, uploader, name_requirement=name_requirement)
+    """The uploader label to render for one file entry (design doc §18,
+    §5.5) -- mirrors `netbbs.net.board_flow._author_display_name`: in an
+    area that displays verified names (asked now), an entry uploaded while
+    it displayed them is shown under the name and attested real name frozen
+    on it then, never the uploader's current ones; otherwise the plain
+    historical `uploader_label`, unchanged, for the identical reason (a
+    mutable `display_name` or a later verification must not retroactively
+    rewrite an already-uploaded entry's attribution). Still `db`-first,
+    unchanged -- see this module's own docstring for why. A fetched Link
+    file's `remote@<origin-fingerprint>` label is presented by the origin
+    node's current friendly identity, exactly as a carried post's author
+    is."""
+    shown_name = getattr(entry, "uploader_shown_name", None)
+    if name_requirement == "verified_and_displayed" and shown_name is not None:
+        return format_stored_name_for_resource(
+            shown_name, entry.uploader_verified_name, name_requirement=name_requirement,
+        )
     return sanitize_text(present_link_author_label(db, entry.uploader_label))
 
 
@@ -1998,7 +2185,7 @@ def _uploader_cell(padded: str) -> str:
     color of its own.
 
     A verified real name arrives pre-styled from
-    `netbbs.attestation.format_name_for_resource`, and an SGR reset
+    `netbbs.attestation.format_stored_name_for_resource`, and an SGR reset
     restores no outer color -- so wrapping the whole cell would color
     the name, then leave everything after the verified unit uncolored.
     Composed beside it instead of around it, the same way
@@ -2052,19 +2239,26 @@ async def _render_file_page(
     uploaders = [
         await lane.run(_uploader_display_name, entry, name_requirement=name_requirement) for entry in page.entries
     ]
-    idx_w, name_w, size_w, date_w, uploader_w = _file_column_widths(
+    widths = _file_column_widths(
         session.terminal_width, uploader_need=max((visible_width(u) for u in uploaders), default=0),
     )
+    if widths is None:
+        await _render_file_prose_rows(
+            session, page, uploaders, accent=accent, divider_color=divider_color,
+            unicode_style=unicode_style, highlighted=highlighted,
+        )
+        return
+    idx_w, name_w, size_w, date_w, uploader_w = widths
 
     header_cols = [
-        f"{'#':^4}",
+        f"{'#':^{idx_w}}",
         f"{'Filename':<{name_w}}",
         f"{'Size':>{size_w}}",
         f"{'Date':<{date_w}}",
         f"{'Uploader':<{uploader_w}}",
     ]
     divider_cols = [
-        rule_char * 4,
+        rule_char * idx_w,
         rule_char * name_w,
         rule_char * size_w,
         rule_char * date_w,
@@ -2078,10 +2272,9 @@ async def _render_file_page(
         if page.pinned_count and position == 1:
             # The pinned files under their own labelled rule, as a board's
             # pinned posts are (issue #675).
-            label = f"{rule_char * 2} Pinned "
-            await session.write_line(colored(
-                label + rule_char * max(0, sum(len(c) for c in divider_cols) + 4 - visible_width(label)),
-                fg_color=divider_color,
+            await session.write_line(horizontal_rule(
+                visible_width(" ".join(divider_cols)), unicode_style=unicode_style, color=divider_color,
+                label="Pinned",
             ))
         if page.pinned_count and position == page.pinned_count + 1:
             await session.write_line(colored(" ".join(divider_cols), fg_color=divider_color))
@@ -2102,7 +2295,9 @@ async def _render_file_page(
         size_str = _format_size(entry.size_bytes)
         size_padded = f"{size_str:>{size_w}}"
 
-        when = format_for_display(entry.created_at, override_format=display_format, override_timezone=display_timezone)
+        when = content_date_for_display(
+            entry.created_at, override_format=display_format, override_timezone=display_timezone,
+        )
         date_cut = cut_to_width(when, date_w)
         if visible_width(date_cut) < date_w:
             date_padded = date_cut + " " * (date_w - visible_width(date_cut))
@@ -2152,20 +2347,61 @@ async def _render_file_page(
             date_cell = colored(date_padded, fg_color=DATE_COLOR)
             uploader_cell = _uploader_cell(uploader_padded)
             await session.write_line(" ".join([idx_cell, name_cell, size_cell, date_cell, uploader_cell]))
-        # Every line, not just the first (issue #463): a description
-        # read out of an archive's FILE_ID.DIZ is up to ten lines of
-        # deliberate layout, and collapsing it into one would throw
-        # away the thing the convention exists to carry. Capped here as
-        # well as at every write path -- a row stored before those
-        # existed (a peer's catalogue entry, a dev script) must not be
-        # able to decide how tall this page is. A blank line inside a
-        # DIZ is written empty rather than as an indent of trailing
-        # spaces.
-        for line in (entry.description or "").splitlines()[:MAX_DESCRIPTION_LINES]:
-            if not line.strip():
-                await session.write_line("")
-                continue
-            await session.write_line(f"      {colored(sanitize_text(line), fg_color=VALUE_COLOR)}")
+        await _write_file_description(session, entry)
+
+
+async def _write_file_description(session: Session, entry: FileEntry) -> None:
+    """The lines under a file's row: its description, indented.
+
+    Every line, not just the first (issue #463): a description read out of
+    an archive's FILE_ID.DIZ is up to ten lines of deliberate layout, and
+    collapsing it into one would throw away the thing the convention exists
+    to carry. Capped here as well as at every write path -- a row stored
+    before those existed (a peer's catalogue entry, a dev script) must not
+    be able to decide how tall this page is. A blank line inside a DIZ is
+    written empty rather than as an indent of trailing spaces."""
+    for line in (entry.description or "").splitlines()[:MAX_DESCRIPTION_LINES]:
+        if not line.strip():
+            await session.write_line("")
+            continue
+        await session.write_line(f"      {colored(sanitize_text(line), fg_color=VALUE_COLOR)}")
+
+
+async def _render_file_prose_rows(
+    session: Session,
+    page: FileEntryPage,
+    uploaders: list[str],
+    *,
+    accent: int | tuple[int, int, int],
+    divider_color: int,
+    unicode_style: bool,
+    highlighted: int | None,
+) -> None:
+    """The page's files as prose rows (`_file_prose_row`), for a terminal
+    too narrow for the columns (issue #1452). As the narrow board list
+    does, a plain rule as wide as the rows stands where the column heading
+    and its rules were, and a pinned block's labelled rule takes its place."""
+    width = session.terminal_width
+    ellipsis = ellipsis_for(session, unicode_style=unicode_style)
+    rule = list_rule(width, unicode_style=unicode_style, color=divider_color)
+    top = (
+        list_rule(width, unicode_style=unicode_style, color=divider_color, label="Pinned")
+        if page.pinned_count else rule
+    )
+    await session.write_line(f"\r\n{top}")
+    for position, entry in enumerate(page.entries, start=1):
+        if page.pinned_count and position == page.pinned_count + 1:
+            await session.write_line(rule)
+        is_highlighted = highlighted == (position - 1)
+        idx_label = f"{'>' if is_highlighted else ' '}[{row_number_label(position)}]"
+        name = sanitize_text(entry.filename)
+        if entry.pinned:
+            name = f"pin {name}"
+        await session.write_line(_file_prose_row(
+            idx_label, name, _format_size(entry.size_bytes), uploaders[position - 1],
+            width=width, highlighted=is_highlighted, accent=accent, ellipsis=ellipsis,
+        ))
+        await _write_file_description(session, entry)
 
 
 def _description_draft_path(db: Database, entry: FileEntry, user: User) -> Path:
@@ -2385,7 +2621,7 @@ async def _handle_describe(
             )
         )
         return page
-    if entry.uploader_user_id == user.id and authored_earlier_by_shared_account(session, "file", entry.id):
+    if entry.uploader_user_id == user.id and authored_earlier_by_shared_account(session, "file", entry.file_id):
         # Issue #1075: every guest uploads as the one shared account, so a
         # guest describes only what it uploaded during this call.
         announce_styled(session, colored("\r\n" + earlier_guest_refusal("this file"), fg_color=ERROR_COLOR))
@@ -2617,7 +2853,7 @@ def _tell_of_upload(session: Session, area: FileArea, *, accent: int) -> Callabl
         if live is None:
             return
         # A guest may describe what it uploaded in this call (issue #1075).
-        note_created_this_call(live, "file", entry.id)
+        note_created_this_call(live, "file", entry.file_id)
         _announce_upload(live, area, entry, accent=accent)
 
     return tell
@@ -2856,7 +3092,7 @@ async def _transfer_link_screen(
                 session, "Browser transfer help", options,
                 about=(
                     "A link to open in a web browser, for a terminal that cannot send or receive "
-                    "files itself. Each link works once."
+                    "files itself. Each link works once, for a few minutes."
                 ),
                 header_color=header_color, unicode_style=unicode_style,
             )
@@ -3033,7 +3269,14 @@ async def _handle_upload(
 
         entry = await lane.run(_store_and_announce)
         # A guest may describe what it uploaded in this call (issue #1075).
-        note_created_this_call(session, "file", entry.id)
+        note_created_this_call(session, "file", entry.file_id)
+    except (FileEntryError, InsufficientLevelError) as exc:
+        # The area was closed, or closed to this caller, while the bytes came
+        # in (issue #1625). An ordinary refusal; the listing says the rest.
+        # `upload_file_from_temp` has removed the staging file.
+        reason = "you may no longer upload here" if isinstance(exc, InsufficientLevelError) else str(exc)
+        announce(session, f"The upload was not stored: {reason}.", tone="error")
+        return False
     except (zmodem.ZmodemError, NotImplementedError) as exc:
         # NotImplementedError: some transports (netbbs.net.web) can't
         # carry raw bytes at all -- see WebSession's docstring. Handled

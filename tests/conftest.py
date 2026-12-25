@@ -17,26 +17,88 @@ call site needs to change.
 
 from __future__ import annotations
 
+import contextlib
+import datetime
 import ipaddress
 import os
+import shutil
 import socket
+import sqlite3
+import tempfile
+from pathlib import Path
 
 import nacl.pwhash
 import pytest
 
 import netbbs.auth.passwords as passwords_module
+import netbbs.storage.database as database_module
 import netbbs.storage.execution as execution_module
 import netbbs.identity.keys as keys_module
 import netbbs.net.ssh as ssh_module
+from tests.scratch_guard import basetemp_problem, scratch_problem
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def pytest_addoption(parser):
+    parser.addoption(
+        "--clock-offset-days", type=int, default=0, metavar="N",
+        help="run with the wall clock N days ahead, to find tests that expire (needs freezegun)",
+    )
+
+
+_shifted_clock = None
+
+
+def _shift_clock(days: int) -> None:
+    """Move `datetime` and `time` ahead for the whole run, before any test
+    module is imported, so a date a module works out at import moves too.
+    The clock keeps ticking. SQLite's own clock, file times and child
+    processes stay on the real date (issue #1635)."""
+    global _shifted_clock
+    try:
+        from freezegun import api, configure
+    except ImportError as exc:
+        raise pytest.UsageError('--clock-offset-days needs freezegun: pip install -e ".[dev]"') from exc
+    # Its default exemptions would leave worker threads on the real date.
+    configure(default_ignore_list=[])
+    # Only the calendar moves. Timeouts are measured on these.
+    for name in ("monotonic", "monotonic_ns", "perf_counter", "perf_counter_ns"):
+        setattr(api, f"fake_{name}", getattr(api, f"real_{name}"))
+    # freezegun drops `fold`, which tells a repeated autumn hour from the first.
+    api.datetime_to_fakedatetime = lambda moment: api.FakeDatetime(
+        moment.year, moment.month, moment.day, moment.hour, moment.minute, moment.second,
+        moment.microsecond, moment.tzinfo, fold=moment.fold,
+    )
+    target = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(days=days)
+    _shifted_clock = api.freeze_time(target, tick=True, ignore=["xdist", "execnet"])
+    _shifted_clock.start()
 
 
 def pytest_configure(config):
+    if config.getoption("--clock-offset-days"):
+        _shift_clock(config.getoption("--clock-offset-days"))
+    # The controller checks once; a worker's basetemp is one xdist chose under it.
+    if not hasattr(config, "workerinput"):
+        problem = basetemp_problem(config.option.basetemp, REPO_ROOT) or scratch_problem(REPO_ROOT)
+        if problem:
+            raise pytest.UsageError(problem)
+        if config.option.basetemp:
+            Path(config.option.basetemp).resolve().parent.mkdir(parents=True, exist_ok=True)
     config.addinivalue_line(
         "markers",
         "timing_sensitive: the test's subject is a real-time window (an input "
         "timeout, a burst threshold), so a starved process fails it by design. "
         "Skipped under pytest-xdist; run them with `pytest -m timing_sensitive`.",
     )
+
+
+def pytest_unconfigure(config):
+    if _shifted_clock is not None:
+        _shifted_clock.stop()
+    # Here, not atexit: an xdist worker can leave without running atexit handlers.
+    if _template_path is not None:
+        shutil.rmtree(_template_path.parent, ignore_errors=True)
 
 
 def pytest_collection_modifyitems(config, items):
@@ -138,6 +200,62 @@ def _fast_argon2id(monkeypatch):
     monkeypatch.setattr(keys_module, "_SAVE_MEMLIMIT", nacl.pwhash.argon2id.MEMLIMIT_MIN)
     monkeypatch.setattr(passwords_module, "_PASSWORD_OPSLIMIT", nacl.pwhash.argon2id.OPSLIMIT_MIN)
     monkeypatch.setattr(passwords_module, "_PASSWORD_MEMLIMIT", nacl.pwhash.argon2id.MEMLIMIT_MIN)
+    yield
+
+
+_FULL_MIGRATIONS = database_module.MIGRATIONS
+_original_apply_migrations = database_module.Database._apply_migrations
+_template_path: Path | None = None
+
+
+def _migrated_template() -> Path:
+    """One database migrated through every migration, made once per test
+    process (each xdist worker has its own) and copied from then on."""
+    global _template_path
+    if _template_path is None:
+        path = Path(tempfile.mkdtemp(prefix="netbbs-template-")) / "template.db"
+        connection = sqlite3.connect(path)
+        try:
+            template = database_module.Database.__new__(database_module.Database)
+            template.path, template.connection = path, connection
+            connection.row_factory = sqlite3.Row
+            template._configure_pragmas()
+            for name, function in (("netbbs_plain_post_body", database_module._plain_post_body),
+                                   ("netbbs_link_user_subject_id", database_module._link_user_subject_id)):
+                connection.create_function(name, 1, function, deterministic=True)
+            _original_apply_migrations(template)
+            connection.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            connection.close()
+        _template_path = path
+    return _template_path
+
+
+def _fresh(connection: sqlite3.Connection) -> bool:
+    return (connection.execute("PRAGMA user_version").fetchone()[0] == 0
+            and connection.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] == 0)
+
+
+@pytest.fixture(autouse=True)
+def _migrated_template_databases(monkeypatch):
+    """Issue #1569: a fresh `Database` starts as a copy of one migrated once.
+
+    Every migration, run from nothing, costs about 0.3 s per database on an
+    idle Windows host and several times that under a parallel suite, and the
+    suite opens thousands. Only a brand-new, empty file with the full
+    migration list is copied: an existing database still migrates from its
+    own version, and a test that truncates `MIGRATIONS` to build an older
+    schema still runs the real migrations it kept. The copy is SQLite's own
+    backup into the open connection, so the pragmas and SQL functions set on
+    it are untouched, and the template was made by those same migrations."""
+    def apply_migrations(self):
+        if database_module.MIGRATIONS is _FULL_MIGRATIONS and _fresh(self.connection):
+            with contextlib.closing(sqlite3.connect(_migrated_template())) as template:
+                template.backup(self.connection)
+            return
+        _original_apply_migrations(self)
+
+    monkeypatch.setattr(database_module.Database, "_apply_migrations", apply_migrations)
     yield
 
 

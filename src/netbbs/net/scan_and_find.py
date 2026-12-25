@@ -47,6 +47,7 @@ from netbbs.net.chat_flow import (
     NAME_GATE_NOTE,
     browse_channels,
     channel_name_gate_unmet,
+    list_readable_channels_for,
     list_visible_channels_for,
 )
 from netbbs.net.file_flow import enter_file_area
@@ -463,6 +464,7 @@ async def _new_scan_screen(
             description_of=_where,
             title="Replies to you",
             empty_message="No replies to you are waiting.",
+            help_about="Replies to your posts you have not read yet, with their board. Picking one opens it there.",
             redraw_in_place=redraw_in_place_enabled(db, user),
             unicode_style=unicode_style_enabled(db, user),
             collapsed=breadcrumb_collapsed_enabled(db, user),
@@ -495,6 +497,11 @@ async def _new_scan_screen(
             title="New scan",
             own=True,
             empty_message="Nothing accessible yet.",
+            help_about=(
+                "Every board, chat channel and file area open to you, the ones you follow first (marked *), "
+                "each with what is new since you last looked. Enter opens a row at its first new item; "
+                "Back brings you here on the next row with something new."
+            ),
             item_keys={"m": _mark_read, "f": _toggle_follow},
             live_keys={"v": _toggle_followed_only, "r": _read_replies, "e": _read_mail},
             masthead=_replies_summary,
@@ -642,7 +649,7 @@ async def _find_screen(
     (message body) -- `netbbs.search`'s three FTS5-backed queries, each
     already filtered to exactly what `user` can currently access (level/
     age/Community gates for boards and file areas, `netbbs.net.
-    chat_flow.list_visible_channels_for` for channels -- the identical
+    chat_flow.list_readable_channels_for` for channels -- the identical
     gates `_new_scan_screen` applies). Never touches Link: search only
     ever queries this node's own locally carried content, and the query
     text itself is never transmitted anywhere (see `netbbs.search`'s own
@@ -738,9 +745,8 @@ async def _find_screen(
             )
             next_index += 1
 
-        visible_channels = list_visible_channels_for(db, user)
         message_hits = search_channel_messages(
-            db, user, query, visible_channels=visible_channels, limit=_SEARCH_RESULT_LIMIT + 1
+            db, user, query, visible_channels=list_readable_channels_for(db, user), limit=_SEARCH_RESULT_LIMIT + 1
         )
         truncated = truncated or len(message_hits) > _SEARCH_RESULT_LIMIT
         for hit in message_hits[:_SEARCH_RESULT_LIMIT]:
@@ -791,6 +797,11 @@ async def _find_screen(
             description_of=lambda item: item.description,
             title=f"Search results for {query!r}",
             empty_message=empty_message,
+            help_about=(
+                "What matched every word you typed, on this node only: [MAIL] your own letters, [POST] "
+                "board posts, [FILE] files, [CHAT] chat lines still kept. At most "
+                f"{_SEARCH_RESULT_LIMIT} of each. Picking one opens it where it is."
+            ),
             redraw_in_place=redraw_in_place_enabled(db, user),
             unicode_style=unicode_style_enabled(db, user),
             collapsed=breadcrumb_collapsed_enabled(db, user),

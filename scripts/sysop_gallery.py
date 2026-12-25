@@ -26,9 +26,11 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import atexit
 import html
 import pathlib
 import re
+import shutil
 import sys
 import tempfile
 import webbrowser
@@ -55,6 +57,7 @@ WALKS: dict[str, tuple[list[str], str]] = {
     "users": (["u"], "Users"),
     "users > registration": (["u", "r"], "Registration"),
     "users > held names": (["u", "h"], "Held names"),
+    "users > levels > levels ladder": (["u", "l", "a"], "Levels ladder"),
     "users > a user": (["u", "u", "0", "1"], "alice"),
     "users > a user > history": (["u", "u", "0", "4", "h"], "Admin actions"),
     "content > a board": (["c", "m", "l", "0", "1"], "General"),
@@ -67,6 +70,8 @@ WALKS: dict[str, tuple[list[str], str]] = {
     "content > a chat bot": (["c", "o", "0", "1"], "Edit chat bot"),
     "content > chat bots > model settings": (["c", "o", "m"], "Model conversation"),
     "content > chat bots > usage": (["c", "o", "u"], "Model usage"),
+    "content > chat bots > budget presets": (["c", "o", "a"], "Budget presets"),
+    "content > chat bots > budget preset preview": (["c", "o", "a", "0", "3"], "Generous"),
     "operations": (["o"], "Operations"),
     "operations > prune drafts": (["o", "p"], "Prune drafts"),
     "operations > repair": (["o", "r"], "Repair carried posts"),
@@ -78,8 +83,15 @@ WALKS: dict[str, tuple[list[str], str]] = {
     "operations > mail > a refused letter": (["o", "m", "r", "o", "0", "1"], "Refused letter"),
     "settings": (["s"], "Settings"),
     "settings > node name": (["s", "n"], "Node name"),
+    "settings > ftn networks": (["s", "e"], "FTN networks"),
+    "settings > ftn networks > new network template": (["s", "e", "c"], "New FTN network"),  # issue #1517
+    "settings > ftn networks > new from nixnet": (["s", "e", "c", "0", "2"], "New FTN network"),
+    "settings > qwknet networks > new network": (["s", "d", "c"], "New QWKnet network"),
     "settings > join link": (["s", "j"], "Join NetBBS Link"),
     "settings > update": (["s", "u"], "Self-update"),
+    "settings > operating limits": (["s", "o"], "Operating limits"),
+    "settings > capacity presets": (["s", "o", "a"], "Capacity presets"),
+    "settings > capacity preset preview": (["s", "o", "a", "0", "3"], "Hub"),
     "settings > welcome banner": (["s", "m", "s", "w"], "Welcome banner"),
     "settings > main menu masthead": (["s", "m", "m", "m"], "Main-menu masthead"),
     "settings > logoff banner": (["s", "m", "s", "l"], "Logoff banner"),
@@ -89,7 +101,6 @@ WALKS: dict[str, tuple[list[str], str]] = {
     "settings > file area masthead": (["s", "m", "m", "f"], "File area masthead"),
     "settings > chat channel masthead": (["s", "m", "m", "c"], "Chat channel picker masthead"),
     "trust > domains": (["s", "p", "d"], "Trust domains"),
-    "trust > anchors": (["s", "p", "a"], "Trust anchors"),
     "trust > reporters": (["s", "p", "r"], "Trusted reporters"),
     "trust > identity authorities": (["s", "p", "i"], "Identity authorities"),
     "trust > published identity": (["s", "p", "p"], "Published identity"),
@@ -261,6 +272,7 @@ def main() -> None:
     from netbbs.storage.execution import DatabaseLane
 
     root = pathlib.Path(tempfile.mkdtemp(prefix="netbbs-sysop-gallery-"))
+    atexit.register(shutil.rmtree, root, ignore_errors=True)
     database = Database(root / "node.db")
     sysop = seed(database)
     database.close()

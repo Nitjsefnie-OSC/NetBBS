@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import os
+import socket
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from netbbs.doors.bbslink import (BINARY, DO, DONT, ECHO, IAC, NAWS, SB, SE, SGA
                                   TelnetEndpoint, validate_bbslink)
 from netbbs.doors.profiles import DoorProfile, ProfileError, preflight
 from netbbs.doors.runtime import run_door
+from tests.test_doors_compatibility import reset_connection
 from tests.test_doors_runtime import FakeSession, db, lane, player
 
 CODES = {"system_code": "SYS1", "auth_code": "authsecret", "scheme_code": "schemesecret"}
@@ -170,7 +172,7 @@ class FakeBBSLink:
     def __init__(self, verdict="complete", token="5f2b9c1d3e4a7", http_status=200):
         self.verdict, self.token, self.http_status = verdict, token, http_status
         self.requests, self.telnet_input, self.events = [], bytearray(), []
-        self.telnet_done = asyncio.Event()
+        self.telnet_done, self.negotiated = asyncio.Event(), asyncio.Event()
 
     async def start(self):
         self.http = await asyncio.start_server(self._http, "127.0.0.1", 0)
@@ -206,6 +208,8 @@ class FakeBBSLink:
                 if not chunk:
                     break
                 self.telnet_input += chunk
+                if bytes([IAC, SE]) in self.telnet_input:
+                    self.negotiated.set()
             writer.write("\r\n╔═ bye".encode("cp437"))
             await writer.drain()
         finally:
@@ -222,8 +226,20 @@ def _run_against(tmp_path, db, lane, player, server, typed=b"", **options):
             door = create_door(db, "BBSLink LORD", "remote", creator=player, profile=profile)
             session = FakeSession()
             session.terminal_width, session.terminal_height = 80, 24
-            session.type_in(typed.decode("latin-1"))
-            result = await asyncio.wait_for(run_door(session, lane, door, player), 10)
+
+            async def type_when_ready():
+                # Like a caller who sees the menu first. Sent earlier, the keys
+                # can overtake the negotiation, and a server that hangs up with
+                # bytes still unread resets the connection.
+                await server.negotiated.wait()
+                session.type_in(typed.decode("latin-1"))
+
+            typing = asyncio.create_task(type_when_ready())
+            try:
+                result = await asyncio.wait_for(run_door(session, lane, door, player), 10)
+            finally:
+                typing.cancel()
+                await asyncio.gather(typing, return_exceptions=True)
             return result, session
         finally:
             await server.stop()
@@ -249,6 +265,47 @@ def test_a_caller_reaches_the_door_through_token_auth_and_telnet(tmp_path, db, l
     assert bytes([IAC]) not in session.written
     assert "Enter Number or Quit: ".encode() in session.written
     assert "╔═ bye".encode("cp437") in session.written or "╔═ bye".encode() in session.written
+
+
+def test_a_reset_by_the_provider_ends_the_door_normally():
+    """Issue #1676: the caller was told that the terminal stream had failed."""
+    async def scenario():
+        with socket.create_server(("127.0.0.1", 0)) as listener:
+            ours = socket.create_connection(listener.getsockname())
+            provider, _ = listener.accept()
+        ours.setblocking(False)
+        endpoint = TelnetEndpoint(ours, 80, 24)
+        try:
+            provider.sendall(b"Goodbye")
+            assert await endpoint.read() == b"Goodbye"
+            reset_connection(provider)
+            assert await endpoint.read() == b""
+            assert isinstance(endpoint.reset, ConnectionError)
+        finally:
+            await endpoint.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
+
+
+def test_output_that_came_with_an_unanswerable_request_is_shown():
+    async def scenario():
+        ours, peer = socket.socketpair()
+        ours.setblocking(False)
+        endpoint = TelnetEndpoint(ours, 80, 24)
+
+        async def gone(data):
+            raise ConnectionResetError("gone")
+
+        endpoint._send = gone
+        try:
+            peer.sendall(b"Goodbye" + bytes([IAC, DO, NAWS]))
+            peer.close()
+            assert await endpoint.read() == b"Goodbye"
+            assert await endpoint.read() == b""
+        finally:
+            await endpoint.close()
+
+    asyncio.run(asyncio.wait_for(scenario(), 5))
 
 
 def test_a_refusal_fails_visibly_with_the_providers_reason(tmp_path, db, lane, player):

@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sqlite3
+import sys
 from pathlib import Path
 from dataclasses import dataclass
 
@@ -22,6 +23,7 @@ from netbbs.backup import (
     door_data_left_behind,
     door_installs_included,
     set_door_installs_included,
+    stored_file_warnings,
     voidrunner_save_directory,
     get_last_backup_summary,
 )
@@ -94,6 +96,7 @@ from netbbs.update_apply import (
     RESTART_MODES,
     ApplyError,
     InstallEnvironment,
+    config_check_command,
     detect_supervisor,
     download_wheel,
     fetch_release_wheel,
@@ -477,19 +480,21 @@ async def _update_settings_screen(
             if status.installable is not None:
                 help_entries.append(MenuEntry(
                     label=menu_key("I", f"nstall {status.installable.tag_name}"),
-                    brief="Download and install it",
+                    brief="Shows the plan before anything",
                 ))
             help_entries.extend([
                 MenuEntry(label=menu_key("R", "estart after install"),
-                          brief="Restart after installing or not"),
-                MenuEntry(label=menu_key("T", "oken"), brief="GitHub token for release checks"),
+                          brief="Steps auto, yes, no"),
+                MenuEntry(label=menu_key("T", "oken"), brief="GitHub token; kept masked"),
                 MenuEntry(label=menu_key("A", "uto-check off" if status.auto_enabled else "uto-check on"),
-                          brief="Daily automatic check on or off"),
+                          brief="At start and every 24 hours"),
             ])
             await show_menu_help(
                 session, "Self-update help", help_entries,
-                about="Check for a newer NetBBS release and install it. A check never installs "
-                      "anything by itself; a token only lifts GitHub's rate limit.",
+                about="The running version, the last release checks, and installing a newer release. A "
+                      "check, scheduled or manual, never installs anything. Install is offered only on the "
+                      "live node, once a check has found a newer release. A token only lifts GitHub's limit "
+                      "of 60 checks an hour per address.",
                 header_color=await lane.run(effective_header_color_256), unicode_style=status.unicode_style,
             )
             status = await _redraw()
@@ -509,7 +514,8 @@ async def _install_release_screen(
        release publishes (`netbbs.update_apply.download_wheel`);
     2. back up the node, exactly as Backup's Create does;
     3. `pip install` the wheel with this installation's extras, and ask a
-       fresh interpreter which version is now installed;
+       fresh interpreter which version is now installed, and that version
+       whether it accepts this node's configuration;
     4. record the install, then either shut down gracefully for the service
        manager to restart into it, or say that the SysOp restarts it.
 
@@ -559,7 +565,7 @@ async def _install_release_screen(
     plan = [
         Field("1. Download", f"netbbs-{release.tag_name.lstrip('vV')} wheel from GitHub, checked against its SHA-256"),
         Field("2. Back up", f"this node, to {backup_root}"),
-        Field("3. Install", f"into {environment.python} with extras: {extras}"),
+        Field("3. Install", f"into {environment.python} with extras: {extras}; then check this node's configuration"),
         Field(
             "4. Restart",
             f"callers warned, node goes down in {delay}s, the service manager starts {release.tag_name}"
@@ -574,6 +580,7 @@ async def _install_release_screen(
         session, title=title,
         sections=[Section(f"{current_version} -> {release.tag_name}", plan)],
         actions=[("i", menu_key("I", "nstall now")), _BACK_ACTION],
+        help_entries=[MenuEntry(label=menu_key("I", "nstall now"), brief="Asks once more, then runs it")],
         redraw_in_place=chrome.redraw_in_place, unicode_style=chrome.unicode_style,
         help_title="Install help",
         help_about=(
@@ -634,7 +641,11 @@ async def _run_install(
         await _show_report(
             session, lane, actor, f"Install {release.tag_name}", sections=sections,
             help_title="Install help",
-            help_about="Why the install stopped, and at which step. The running version is unchanged.",
+            help_about=(
+                "Why the install stopped, and at which step. The node keeps running its current version. "
+                "If the reason says pip changed the environment, restart the service or roll back by hand. "
+                "If it is about the configuration, correct that on the host first, then restart the service."
+            ),
         )
 
     token = await lane.run(get_github_pat)
@@ -656,6 +667,7 @@ async def _run_install(
         await _fail("backup", str(exc))
         return
     await lane.run(lambda db: record_action(db, actor=actor, action="create_backup", detail=str(backup_path)))
+    await _announce_stored_file_warnings(session, backup_path)
 
     await session.write_line(colored("Installing (this can take a few minutes)...", fg_color=MUTED_COLOR))
 
@@ -666,7 +678,8 @@ async def _run_install(
         record after it, would leave the environment changed with nothing
         saying so. Returns `(result, detail, pip log)`, where `result` is
         "refused" (nothing changed), "dirty" (pip changed the environment
-        but it does not report the target) or "installed"."""
+        but it does not report the target), "config" (installed, but it does
+        not accept this node's configuration) or "installed"."""
         try:
             status, log = await run_bounded(pip_command(environment, wheel_path), timeout_seconds=PIP_TIMEOUT_SECONDS)
         except (ApplyError, OSError) as exc:
@@ -693,6 +706,39 @@ async def _run_install(
             )
             return "dirty", note, log
 
+        # Issue #1630: a release may refuse a file this version accepts, and a
+        # node restarted into that would stay down. The old process keeps
+        # running instead, whoever restarts the service.
+        try:
+            check_status, answer = await run_bounded(
+                config_check_command(environment.python, sys.argv[1:]), timeout_seconds=60
+            )
+        except (ApplyError, OSError) as exc:
+            check_status, answer = None, str(exc)
+        if check_status != 0:
+            if check_status is None:
+                # Nobody asked it, so the file may well be fine.
+                note = (
+                    f"{release.tag_name} is installed, but whether it accepts this node's configuration could "
+                    "not be checked -- restart the service yourself and see that it comes up"
+                )
+                reason = f"The check did not run: {answer}"
+            else:
+                answer = answer.strip().splitlines()[-1] if answer.strip() else (
+                    f"(no reason given, status {check_status})"
+                )
+                note = (
+                    f"{release.tag_name} is installed, but it does not accept this node's configuration -- "
+                    "correct the configuration before you restart the service"
+                )
+                reason = f"{release.tag_name} says: {answer}"
+            await lane.run(
+                lambda db: record_install(
+                    db, from_version=current_version, to_version=release.tag_name, restarting=False, note=note,
+                )
+            )
+            return "config", f"{note}. {reason}", ""
+
         def _record(db: Database) -> None:
             record_install(db, from_version=current_version, to_version=release.tag_name, restarting=False)
             record_check_outcome(db, f"installed {release.tag_name}; restart the service to run it")
@@ -707,7 +753,7 @@ async def _run_install(
 
     result, detail, log = await _run_to_completion(_install_and_record())
     if result != "installed":
-        await _fail("install", detail, log)
+        await _fail("configuration check" if result == "config" else "install", detail, log)
         return
 
     # Armed only now, and only if nothing else has claimed the node's shutdown
@@ -827,6 +873,14 @@ async def _create_live_backup_owned(
         raise cancelled
 
 
+async def _announce_stored_file_warnings(session: Session, backup_path: Path) -> None:
+    """Say which files a finished backup had to leave out (issue #1620). A
+    few by name: the screen below still has to fit."""
+    lines = await asyncio.to_thread(stored_file_warnings, backup_path, limit=3)
+    for index, line in enumerate(lines):
+        _announce(session, line, color=MUTED_COLOR if index else WARNING_COLOR)
+
+
 def _backup_door_sections(voidrunner_dir: Path, installs_on: bool) -> list[Section]:
     """The Backup page's door sections, for a node that has doors."""
     return [
@@ -844,6 +898,10 @@ def _backup_door_sections(voidrunner_dir: Path, installs_on: bool) -> list[Secti
             Field(
                 "War Dialer", "existing node-default and registered override worlds",
                 note="Close War Dialer sessions before backup; restore requires explicit world destinations.",
+            ),
+            Field(
+                "Lunar Lander", "the node's own pilot records",
+                note="Snapshotted consistently while callers play; restored beside the database.",
             ),
             Field(
                 "Door outbound receipts", "included automatically",
@@ -918,8 +976,9 @@ async def _backup_status_screen(
 
         # One successful run is already the "Last backup" above; a lone
         # failed or skipped scheduled run is not, and would otherwise stay
-        # invisible until a second run (Codex review, issue #727).
-        if len(history) > 1 or (history and not history[0].outcome.startswith("succeeded")):
+        # invisible until a second run (Codex review, issue #727). Nor is
+        # what a successful one had to leave out (issue #1620).
+        if len(history) > 1 or (history and history[0].outcome not in ("succeeded", "succeeded (scheduled)")):
             sections.append(Section("Recent backups", [Table(
                 ("When", "Outcome"),
                 [
@@ -977,10 +1036,19 @@ async def _backup_status_screen(
             ),
             sections=sections, actions=actions, page=page,
             redraw_in_place=chrome.redraw_in_place, unicode_style=unicode_style,
+            help_entries=[
+                *([MenuEntry(label=menu_key("C", "reate backup now"), brief="A complete backup; asks first")]
+                  if can_create else []),
+                *([MenuEntry(label=menu_key("D", "oor installations"), brief="Toggle; from the next backup")]
+                  if can_create and has_doors else []),
+                MenuEntry(label=menu_key("S", "chedule & destination"), brief="When, how many, and where"),
+            ],
             help_title="Backup help",
             help_about=(
-                "Complete local backups of this node: when the last one ran, the schedule, and where they "
-                "go. A backup can be made while the node runs."
+                "Complete local backups of this node: the last one, recent runs, the schedule and where "
+                "backups go, and what of the doors a backup holds. Create backup now asks first and runs "
+                "while the node stays up; it needs the live node. Door installations is a toggle for "
+                "every backup from the next one on. Restore is a shell command, with the node stopped."
             ),
         )
         if choice == "b":
@@ -1053,6 +1121,7 @@ async def _backup_status_screen(
                 + colored("  Created: ", fg_color=LABEL_COLOR)
                 + colored(sanitize_text(str(created)), fg_color=METADATA_COLOR),
             )
+            await _announce_stored_file_warnings(session, created)
             try:
                 await lane.run(
                     lambda db: record_action(
@@ -1277,6 +1346,11 @@ async def _diagnostic_log_screen(session: Session, lane: DatabaseLane, actor: Us
             stable_id_of=lambda entry: entry.id,
             description_of=lambda entry: sanitize_text(entry.message),
             title="Diagnostic log", own=True,
+            help_about=(
+                "Warnings and errors Link and the MRC bridge logged, newest first unless you change the order. "
+                "Pick one to read it in full. Old entries are dropped by the Diagnostics kept limits under "
+                "Settings, Operating limits. Nothing here changes anything."
+            ),
             empty_message="Nothing logged yet.",
             start_stable_id=reopen_at,
             on_sort=_flip_order,
@@ -1443,6 +1517,11 @@ async def _audit_log_screen(
                 name_segments_of=_row_name_segments,
                 title=title, own=True,
                 masthead=masthead,
+                help_about=(
+                    "Moderation and administrative actions, newest first unless you change the order: when, "
+                    "what and by whom. Pick one to see it in full, with its object, target and detail. "
+                    "Nothing here changes anything."
+                ),
                 empty_message="Nothing logged yet.",
                 start_stable_id=reopen_at,
                 on_sort=_flip_order,
@@ -1678,6 +1757,11 @@ async def _node_log_screen(session: Session, lane: DatabaseLane, actor: User) ->
             description_of=lambda entry: entry.message,
             name_segments_of=_row_segments,
             title="Node log", own=True,
+            help_about=(
+                "The newest part of netbbs.log beside the database, warnings and errors first. Level widens "
+                "that to everything or narrows it to errors; Follow shows new lines as they come. Pick an "
+                "entry to read it in full. Read-only."
+            ),
             # One call serves every [L]evel, so this names no level; the
             # standing line below says which one is showing.
             empty_message=f"Nothing at this level in the newest part of {path.name}.",
@@ -1716,7 +1800,7 @@ async def _node_log_screen(session: Session, lane: DatabaseLane, actor: User) ->
             actions=[_BACK_ACTION],
             redraw_in_place=chrome.redraw_in_place, unicode_style=chrome.unicode_style,
             help_title="Log entry help",
-            help_about="One warning or error from the node's log file, in full.",
+            help_about="One entry from the node's log file, in full, with any lines that continued it.",
         )
 
 
@@ -1846,11 +1930,13 @@ async def _prune_drafts_screen(session: Session, lane: DatabaseLane, actor: User
                 subtitle="Abandoned post-edit and bio drafts past the retention window.",
             ),
             sections=[_prune_report_section(report)], actions=actions,
+            help_entries=[MenuEntry(label=menu_key("D", "elete stale drafts now"),
+                                    brief="Deletes them at once, no question")] if len(actions) > 1 else None,
             redraw_in_place=chrome.redraw_in_place, unicode_style=chrome.unicode_style,
             help_title="Prune drafts help",
             help_about=(
-                "Unsaved post edits and bio drafts nobody has touched for longer than the retention window. "
-                "Deleting them cannot be undone."
+                "Draft files nobody has touched for 30 days: unsaved post edits and profile bios. Delete "
+                "removes them at once, with no question, and cannot be undone; drafts newer than that stay."
             ),
         )
         if choice == "b":
@@ -1928,11 +2014,17 @@ async def _search_indexes_screen(session: Session, lane: DatabaseLane, actor: Us
                 subtitle="What Find searches, compared with the content it indexes.",
             ),
             sections=[_search_index_section(report)], actions=actions,
+            help_entries=[
+                *([MenuEntry(label=menu_key("R", "ebuild"), brief="Replace every index from content")]
+                  if not report.is_clean else []),
+                MenuEntry(label=menu_key("C", "heck again"), brief="Compare once more"),
+            ],
             redraw_in_place=chrome.redraw_in_place, unicode_style=chrome.unicode_style,
             help_title="Search indexes help",
             help_about=(
-                "What Find searches, compared with the content it should cover. Rebuild an index that has "
-                "fallen behind."
+                "What Find searches, compared with the posts, files, chat and mail it should cover: counts "
+                "only, never the content. Rebuild replaces every index from the content itself, with no "
+                "question; it cannot lose anything. Check again compares once more."
             ),
         )
         if choice == "b":

@@ -1,5 +1,6 @@
 """
-The scanner: local posts on FTN boards out to the uplink (design doc §6.8).
+The scanner: local posts on FTN boards out to the uplink, and to the points
+and downlinks carrying their echo (design doc §6.8; issue #1479).
 
 `export_post_if_ftn` is called wherever a post becomes visible on its
 board -- written on an unmoderated board, or approved on a moderated one
@@ -12,7 +13,11 @@ Nothing is exported that:
 - is not approved;
 - sits on a board carrying no echo, or on a network that is not enabled;
 - arrived from FTN (`posts.ftn_inbound`): a gateway that re-exported what
-  it tossed would loop mail back into the network;
+  it tossed would loop mail back into the network. The exception is a
+  point's or downlink's echomail (issues #1478, #1479), which this node
+  sends on to the uplink and its other links: kept in `ftn_point_waiting`
+  while its post waits for a moderator, it is fanned out here once the
+  post is approved;
 - is an edit of an earlier post. FTN has no edits, and a second copy
   would read as a new message;
 - sits on a board that sends real names (`sends_real_names`, issue
@@ -20,8 +25,12 @@ Nothing is exported that:
 
 Each exported post gets a MSGID, stored on the post so replies from
 elsewhere thread under it, and a REPLY when it answers a post that has
-one. SEEN-BY carries this node and its uplink and PATH this node (a point
-adds neither: its boss does it for it, FSC-0074).
+one. SEEN-BY carries this node, its uplink and every downlink the post goes
+to, and PATH this node (a point adds neither: its boss does it for it,
+FSC-0074). Each point and downlink carrying the echo gets its own copy of
+the same message (`netbbs.ftn.fanout.link_copies_without_commit`); one at
+its queue bound is skipped with a node-log line, and the post still goes
+to the uplink.
 
 A copy of a post written to several boards at once (issue #1298, design doc
 §6.8) is its own echomail message with its own MSGID. Its first body line,
@@ -78,16 +87,35 @@ def export_post_if_ftn(db: Database, post: Post, board: Board) -> bool:
     if network is None or not network.enabled:
         return False
     row = db.connection.execute(
-        "SELECT ftn_inbound, edit_of_post_id, parent_post_id, author_user_id FROM posts WHERE post_id = ?",
+        "SELECT ftn_inbound, edit_of_post_id, parent_post_id, author_user_id, author_verified_name "
+        "FROM posts WHERE post_id = ?",
         (post.post_id,),
     ).fetchone()
-    if row is None or row["ftn_inbound"] or row["edit_of_post_id"] is not None:
+    if row is None or row["edit_of_post_id"] is not None:
         return False
+    if row["ftn_inbound"]:
+        # A link's echomail goes on to the uplink and the other links once
+        # its post is approved (issues #1478, #1479); anything else from
+        # FTN never goes back.
+        from netbbs.ftn.links import release_link_echomail_without_commit
+
+        try:
+            queued = release_link_echomail_without_commit(db, post.post_id)
+        except FtnQueueFullError as exc:
+            db.connection.rollback()
+            _logger.warning("FTN %s: a point's post %s was not sent on: %s", network.name, post.post_id, exc)
+            return False
+        db.connection.commit()
+        return queued
 
     real_names = sends_real_names(db, board)
     from_name = post.author_label
     if real_names:
-        verified = _verified_real_name(db, row["author_user_id"])
+        # The name frozen on the post when it was written, which is what the
+        # board shows it under (design doc §5.5): the network copy and the
+        # local view always agree, whatever has happened to the attestation
+        # since -- an approval on a moderated board can come much later.
+        verified = _frozen_real_name(row)
         if verified is None:
             _logger.warning(
                 "FTN %s: post %s on %s was not exported: the echo takes real names, and its author has no "
@@ -98,16 +126,21 @@ def export_post_if_ftn(db: Database, post: Post, board: Board) -> bool:
     to_name, reply_msgid = TO_ALL, None
     if row["parent_post_id"] is not None:
         parent = db.connection.execute(
-            "SELECT ftn_msgid, ftn_inbound, author_label, author_user_id FROM posts WHERE post_id = ?",
+            "SELECT ftn_msgid, ftn_inbound, author_label, author_user_id, author_verified_name "
+            "FROM posts WHERE post_id = ?",
             (row["parent_post_id"],),
         ).fetchone()
         if parent is not None:
             reply_msgid = parent["ftn_msgid"] or None
             to_name = _reply_to_name(db, parent, real_names=real_names)
     local_time, offset = _local_time(db, post.created_at)
+    # --- echomail fan-out (issue #1479): the links carrying the echo get it too ---
+    links = _links_carrying(db, network, area.tag)
+    # --- end echomail fan-out ---
     message = _echomail(
         db, network, area.tag, to_name=to_name, from_name=from_name, subject=post.subject,
         body=_crossposted_line(db, post, area.network_id, area.tag) + post.body, date=local_time,
+        origin_text=area.origin_text, links=links,
     )
     if real_names:
         size = encoded_name_bytes(from_name, outbound_charset(message))
@@ -125,9 +158,10 @@ def export_post_if_ftn(db: Database, post: Post, board: Board) -> bool:
         message.kludges.append(("REPLY", reply_msgid))
     message.kludges += [("PID", PRODUCT), ("TZUTC", format_tzutc(offset))]
     try:
+        encoded = encode_message(message)
         queued = enqueue_outbound_without_commit(
             db, network.id, kind="echomail", reference_id=post.post_id, destination=str(network.uplink_address),
-            packed=_pack(message),
+            packed=pack_message(encoded),
         )
     except FtnQueueFullError as exc:
         db.connection.rollback()
@@ -135,16 +169,38 @@ def export_post_if_ftn(db: Database, post: Post, board: Board) -> bool:
         return False
     if queued:
         db.connection.execute("UPDATE posts SET ftn_msgid = ? WHERE post_id = ?", (msgid, post.post_id))
+        if links:
+            from netbbs.ftn.fanout import link_copies_without_commit
+
+            link_copies_without_commit(db, network, encoded, area.tag, post.post_id, links)
     db.connection.commit()
     return queued
 
 
+def _links_carrying(db: Database, network: FtnNetwork, tag: str) -> list:
+    """The active points and downlinks carrying echo `tag` (issue #1479);
+    none on a schema older than links, or for a node that is a point."""
+    import sqlite3
+
+    from netbbs.ftn.links import ECHO, links_carrying
+
+    if network.our_address.point or network.id is None:
+        return []
+    try:
+        return links_carrying(db, network.id, ECHO, tag)
+    except sqlite3.OperationalError:
+        return []
+
+
 def _echomail(
     db: Database, network: FtnNetwork, tag: str, *, to_name: str, from_name: str, subject: str, body: str,
-    date: datetime.datetime | None,
+    date: datetime.datetime | None, origin_text: str = "", links: list = (),
 ) -> FtnMessage:
     """The echomail message a post on echo `tag` leaves as, but for its
-    kludges: everything that decides its character set."""
+    kludges: everything that decides its character set. `origin_text` is
+    the board's own Origin (issue #1474); empty, the network's is used, and
+    without one the BBS's name. `links` are the points and downlinks it goes
+    to as well (issue #1479): each downlink joins its SEEN-BY."""
     ours, uplink = network.our_address, network.uplink_address
     return FtnMessage(
         to_name=to_name,
@@ -154,8 +210,10 @@ def _echomail(
         area=tag,
         date=date,
         tear_line=PRODUCT,
-        origin=build_origin(network.origin_text or get_node_display_name(db), ours),
-        seen_by=[uplink.net_node] if ours.point else [ours.net_node, uplink.net_node],
+        origin=build_origin(origin_text or network.origin_text or get_node_display_name(db), ours),
+        seen_by=[uplink.net_node] if ours.point else sorted({ours.net_node, uplink.net_node,
+                                                             *(link.address.net_node for link in links
+                                                               if not link.is_point)}),
         path=[] if ours.point else [ours.net_node],
         orig_net=ours.net,
         orig_node=ours.node,
@@ -222,12 +280,14 @@ def real_name_refusal(
         to_name = TO_ALL
         if parent_post_id is not None:
             parent = db.connection.execute(
-                "SELECT ftn_inbound, author_label, author_user_id FROM posts WHERE post_id = ?", (parent_post_id,)
+                "SELECT ftn_inbound, author_label, author_user_id, author_verified_name FROM posts WHERE post_id = ?",
+                (parent_post_id,),
             ).fetchone()
             if parent is not None:
                 to_name = _reply_to_name(db, parent, real_names=True)
         charset = outbound_charset(_echomail(
             db, network, area.tag, to_name=to_name, from_name=name, subject=subject, body=body, date=None,
+            origin_text=area.origin_text,
         ))
     size = encoded_name_bytes(name, charset)
     if size <= MAX_NAME_BYTES:
@@ -250,13 +310,24 @@ def _verified_real_name(db: Database, user_id: int | None) -> str | None:
     return attestation.attested_value if attestation is not None else None
 
 
+def _frozen_real_name(row) -> str | None:
+    """The verified real name frozen on posts `row` when its local author
+    wrote it (design doc §5.5), or `None`: a carried post's frozen name is
+    not this node's to send, and a post written before its board displayed
+    names has none."""
+    if row["author_user_id"] is None:
+        return None
+    return row["author_verified_name"]
+
+
 def _reply_to_name(db: Database, parent, *, real_names: bool) -> str:
     """The To name of a reply to `parent` (a posts row): the name the network
-    knows its author by. That is the verified real name of a local author on
-    a board that sends real names, else the author's label -- the username,
-    or the name in an FTN author's `Name (zone:net/node)`."""
+    knows its author by. That is the verified real name frozen on a local
+    author's post on a board that sends real names -- the From it went out
+    under -- else the author's label: the username, or the name in an FTN
+    author's `Name (zone:net/node)`."""
     if real_names and not parent["ftn_inbound"]:
-        name = _verified_real_name(db, parent["author_user_id"])
+        name = _frozen_real_name(parent)
         if name is not None:
             return name
     return _name_of(parent["author_label"])
@@ -280,11 +351,6 @@ def _crossposted_line(db: Database, post: Post, network_id: int, own_tag: str) -
     if not tags:
         return ""
     return f"{CROSSPOSTED_PREFIX}{', '.join(tags)}\n"
-
-
-def _pack(message: FtnMessage) -> bytes:
-    """The encoded packed message, as the queue stores it."""
-    return pack_message(encode_message(message))
 
 
 def _name_of(label: str) -> str:

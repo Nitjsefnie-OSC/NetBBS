@@ -7,6 +7,7 @@ event.
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -62,6 +63,7 @@ from netbbs.link.node_identity import bootstrap_node_identity
 from netbbs.link.protocol import PeerRecord
 from netbbs.moderation.roles import BoardPermission, grant_permissions
 from netbbs.storage.database import Database
+from netbbs.timeutil import utc_iso
 
 
 @pytest.fixture
@@ -111,7 +113,7 @@ def test_link_board_refuses_to_relink_an_already_linked_board(db, alice, node_id
     board = create_board(db, "general", creator=alice)
     link_board(db, board, node_identity=node_identity)
 
-    with pytest.raises(LinkBoardsError):
+    with pytest.raises(LinkBoardsError, match="is already Linked"):
         link_board(db, board, node_identity=node_identity)
 
 
@@ -537,7 +539,7 @@ def test_board_origin_fingerprint_uses_override_once_a_transfer_completes(db, al
 def test_board_origin_fingerprint_raises_for_an_unlinked_board(db, alice):
     board = create_board(db, "general", creator=alice)
 
-    with pytest.raises(LinkBoardsError):
+    with pytest.raises(LinkBoardsError, match="board 'general' is not Linked"):
         board_origin_fingerprint(db, board)
 
 
@@ -565,7 +567,7 @@ def test_offer_board_origin_transfer_refuses_when_not_the_current_origin(db, ali
     link_board(db, board, node_identity=node_identity)
     record_board_origin_change(db, board.board_id, remote_node_identity.fingerprint)
 
-    with pytest.raises(LinkBoardsError):
+    with pytest.raises(LinkBoardsError, match="this node is not board 'general''s current origin"):
         offer_board_origin_transfer(
             db, board, node_identity=node_identity, new_origin_fingerprint=remote_node_identity.fingerprint
         )
@@ -579,7 +581,7 @@ def test_offer_board_origin_transfer_refuses_a_second_outstanding_offer(db, alic
     )
 
     third_party = bootstrap_node_identity("third-party")
-    with pytest.raises(LinkBoardsError):
+    with pytest.raises(LinkBoardsError, match="already has an outstanding, unaccepted transfer offer"):
         offer_board_origin_transfer(
             db, board, node_identity=node_identity, new_origin_fingerprint=third_party.fingerprint
         )
@@ -615,7 +617,7 @@ def test_accept_board_origin_transfer_refuses_an_offer_not_naming_this_node(
         db, board, node_identity=node_identity, new_origin_fingerprint=third_party.fingerprint
     )
 
-    with pytest.raises(LinkBoardsError):
+    with pytest.raises(LinkBoardsError, match="this offer does not name this node as the proposed new origin"):
         accept_board_origin_transfer(db, board, node_identity=remote_node_identity, offer=offer)
 
 
@@ -1034,7 +1036,7 @@ def test_close_board_if_linked_refuses_when_not_the_current_origin(db, alice, no
     link_board(db, board, node_identity=node_identity)
     record_board_origin_change(db, board.board_id, remote_node_identity.fingerprint)
 
-    with pytest.raises(LinkBoardsError):
+    with pytest.raises(LinkBoardsError, match="this node is not board 'general''s current origin"):
         close_board_if_linked(db, board, node_identity=node_identity)
 
 
@@ -1043,7 +1045,7 @@ def test_close_board_if_linked_refuses_an_already_closed_board(db, alice, node_i
     link_board(db, board, node_identity=node_identity)
     close_board_if_linked(db, board, node_identity=node_identity)
 
-    with pytest.raises(LinkBoardsError):
+    with pytest.raises(LinkBoardsError, match="is already closed"):
         close_board_if_linked(db, board, node_identity=node_identity)
 
 
@@ -1373,14 +1375,17 @@ def _accept_remote_attestation(
     Built through the ingest path rather than by writing the tables, so the
     projection under test is the one a real pull produces.
     """
+    # Materializing a post reads the real clock, so the attestation has to be
+    # live on whatever day the suite runs (issue #1635).
+    now = datetime.now(timezone.utc)
     subject = TrustSubject.user(remote_node_identity.fingerprint, "wanderer")
     register_subject(
-        db, subject, first_accepted_at="2026-08-01T00:00:00+00:00",
-        now_iso="2026-09-15T12:00:00+00:00",
+        db, subject, first_accepted_at=utc_iso(now - timedelta(days=45)),
+        now_iso=utc_iso(now),
     )
     configure_attestation_authority(
         db, remote_node_identity.fingerprint, attributes=["age", "name"],
-        reason="peer operator", now_iso="2026-09-15T12:00:00+00:00",
+        reason="peer operator", now_iso=utc_iso(now),
     )
     ingest_remote_attestation(
         db,
@@ -1391,11 +1396,11 @@ def _accept_remote_attestation(
             attribute=attribute,
             attested_value=value,
             subject_opt_in=True,
-            issued_at="2026-09-15T11:00:00+00:00",
-            expires_at="2026-12-01T11:00:00+00:00",
+            issued_at=utc_iso(now - timedelta(hours=1)),
+            expires_at=utc_iso(now + timedelta(days=77)),
         ),
         issuer_verify_key=remote_node_identity.signing_key.verify_key,
-        now_iso="2026-09-15T12:00:00+00:00",
+        now_iso=utc_iso(now),
     )
     return subject
 
@@ -1820,7 +1825,43 @@ def test_supersession_follows_receipt_order_not_the_clock(db, alice):
     first = edit_post(db, post, board, subject="Plans", body="v2", edited_by=alice)
     second = edit_post(db, get_post(db, first.post_id), board, subject="Plans", body="v3", edited_by=alice)
     # The first edit claims a later time than the second.
-    db.connection.execute("UPDATE posts SET created_at = '2030-01-01T00:00:00.000000Z' WHERE id = ?", (first.id,))
+    later = utc_iso(datetime.now(timezone.utc) + timedelta(days=365))
+    db.connection.execute("UPDATE posts SET created_at = ? WHERE id = ?", (later, first.id))
     db.connection.commit()
     assert _superseded_by_a_newer_approved_revision(db, get_post(db, first.post_id))
     assert not _superseded_by_a_newer_approved_revision(db, get_post(db, second.post_id))
+
+
+# -- a carried post's verified name is frozen when this node stores it ------
+# -- (design doc §5.5) -------------------------------------------------------
+
+
+def test_a_carried_post_keeps_the_remote_name_accepted_when_it_was_stored(db, remote_node_identity):
+    from netbbs.net.board_flow import _author_display_name
+    from netbbs.rendering.ansi import strip_ansi
+
+    board_id = _gate_board(db, remote_node_identity, name_requirement="verified_and_displayed")
+    _accept_remote_attestation(db, remote_node_identity, attribute="name", value="Wanda Erer")
+    root = _remote_post(remote_node_identity, board_id=board_id)
+    stored = materialize_carried_post(db, root, sender_fingerprint=remote_node_identity.fingerprint)
+    assert stored.author_shown_name == stored.author_label
+    assert stored.author_verified_name == "Wanda Erer"
+
+    # The home node replaces the attestation: the stored post is unchanged.
+    db.connection.execute("UPDATE link_remote_attestations SET attested_value = 'Wanda Other'")
+    db.connection.commit()
+    edit = _remote_edit(remote_node_identity, root, body="second thoughts")
+    edited = materialize_carried_post_edit(db, edit, sender_fingerprint=remote_node_identity.fingerprint)
+    # An edit is shown under what its post was first shown under.
+    assert edited.author_verified_name == "Wanda Erer"
+    rendered = strip_ansi(_author_display_name(db, stored, name_requirement="verified_and_displayed"))
+    assert "(=Wanda Erer=)" in rendered and "Other" not in rendered
+
+
+def test_a_carried_post_on_a_board_not_displaying_names_freezes_nothing(db, remote_node_identity):
+    board_id = _gate_board(db, remote_node_identity, name_requirement="verified")
+    _accept_remote_attestation(db, remote_node_identity, attribute="name", value="Wanda Erer")
+    stored = materialize_carried_post(
+        db, _remote_post(remote_node_identity, board_id=board_id), sender_fingerprint=remote_node_identity.fingerprint
+    )
+    assert (stored.author_shown_name, stored.author_verified_name) == (None, None)

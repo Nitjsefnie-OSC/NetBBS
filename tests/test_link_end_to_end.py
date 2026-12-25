@@ -62,7 +62,7 @@ from netbbs.link.boards import LinkContext, link_board, queue_board_post_if_link
 from netbbs.link.channels import link_channel, queue_channel_message_if_linked
 from netbbs.link.file_transfer import apply_received_chunk, compute_transfer_id, get_transfer
 from netbbs.link.files import get_remote_file, link_file_area, list_remote_files, queue_file_descriptor_if_linked
-from netbbs.link.mail import compose_link_message, expire_link_message_delivery, unexpire_link_message_delivery
+from netbbs.link.mail import compose_link_message, expire_link_message_delivery
 from netbbs.link.node_identity import bootstrap_node_identity
 from netbbs.link.protocol import FileChunkRequest, LinkNode
 from netbbs.link.store import load_link_node
@@ -426,14 +426,9 @@ def test_link_mail_dead_lettered_delivery_recovers_via_replay_and_real_transport
         ).fetchone()
         assert expired_row["link_delivery_status"] == "expired"
 
-        # replay_work_item only resets the work item itself -- undoing
-        # the mail_messages 'expired' side effect back to 'pending' is
-        # the *caller's* job (see that function's own docstring), the
-        # same pairing netbbs.net.admin_flow's real Outbox replay
-        # handler performs (replay_work_item then unexpire_link_message_
-        # delivery, both against the same reference_id).
-        replayed = replay_work_item(dialer.db, work_item.id, replayed_by=alice)
-        unexpire_link_message_delivery(dialer.db, replayed.reference_id)
+        # replay_work_item undoes the mail_messages 'expired' side effect
+        # back to 'pending' itself, in the same transaction (issue #1535).
+        replay_work_item(dialer.db, work_item.id, replayed_by=alice)
         replayed = list_work_items(dialer.db, kind=KIND_LINK_MAIL_DELIVERY)[0]
         assert replayed.status == "pending"
         pending_row = dialer.db.connection.execute(
@@ -1498,7 +1493,7 @@ def test_remote_file_withdrawal_signed_by_anyone_but_the_origin_changes_nothing(
                 original = transport_module.request_file_chunk
                 transport_module.request_file_chunk = refuse_as_gone
                 try:
-                    with pytest.raises(LinkProtocolError):
+                    with pytest.raises(LinkProtocolError, match="file_withdrawal from origin .* does not verify"):
                         await fetch_next_file_chunk(
                             seed_node, session, f"http://127.0.0.1:{dialer_server.port}",
                             seed.lane, remote_file,
@@ -1688,7 +1683,7 @@ def test_remote_file_withdrawal_cannot_be_spoofed_with_the_files_own_descriptor(
                     # Refused while still being parsed, so it never even
                     # reaches the withdrawal path -- an ordinary failed
                     # fetch, not a RemoteFileWithdrawnError.
-                    with pytest.raises(LinkTransportError) as raised:
+                    with pytest.raises(LinkTransportError, match="sent no usable withdrawal: expected") as raised:
                         await fetch_next_file_chunk(
                             seed_node, session, f"http://127.0.0.1:{dialer_server.port}",
                             seed.lane, remote_file,
@@ -1788,12 +1783,17 @@ def test_remote_file_withdrawal_issued_to_another_node_or_gone_stale_changes_not
 
                 original = transport_module.request_file_chunk
                 try:
-                    for build in (issued_elsewhere, other_transfer, replayed_nonce, stale):
+                    for build, reason in (
+                        (issued_elsewhere, "was issued to 'somebody-else', not this node"),
+                        (other_transfer, "not this node's fetch of that file"),
+                        (replayed_nonce, "does not echo the nonce"),
+                        (stale, "is outside the 300-second freshness window"),
+                    ):
                         async def refuse(node, session, base_url, chunk_request, _b=build, **kwargs):
                             raise transport_module.RemoteFileWithdrawnError("gone", _b(chunk_request))
 
                         transport_module.request_file_chunk = refuse
-                        with pytest.raises(LinkProtocolError):
+                        with pytest.raises(LinkProtocolError, match=reason):
                             await fetch_next_file_chunk(
                                 seed_node, session, f"http://127.0.0.1:{dialer_server.port}",
                                 seed.lane, remote_file,
@@ -1959,7 +1959,7 @@ def test_a_withdrawal_is_refused_when_the_origin_is_no_longer_a_peer(tmp_path):
                 original = transport_module.request_file_chunk
                 transport_module.request_file_chunk = drop_the_peer_then_report_gone
                 try:
-                    with pytest.raises(LinkProtocolError):
+                    with pytest.raises(LinkProtocolError, match="is no longer a completed peer"):
                         await fetch_next_file_chunk(
                             seed_node, session, f"http://127.0.0.1:{dialer_server.port}",
                             seed.lane, remote_file,

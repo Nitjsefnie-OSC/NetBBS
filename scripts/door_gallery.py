@@ -2,6 +2,11 @@
 
     python scripts/door_gallery.py voidrunner --out build/gallery --open
     python scripts/door_gallery.py war_dialer --widths 80 64 40 --fresh
+    python scripts/door_gallery.py lunar_lander
+
+Lunar Lander needs 80x24 and pauses below it (issue #1542), so it is drawn at
+80x24 and 132x50 instead of the other doors' 80, 64 and 40 columns. Voidrunner
+is drawn at 132x50 as well, where its console widens (v1.7.0).
 
 Voidrunner is vendored from its own repository (issue #1216), and screen changes
 are reviewed there, with Thiesi/Voidrunner's `tools/door_gallery.py`. Its walks
@@ -83,6 +88,9 @@ PAGE_NOTE = re.compile(r"page (\d+)/(\d+)")
 QUIET = 0.15
 SETTLE = 0.75
 ANSWER = 6.0  # a keypress can take a second to redraw; past this it did nothing.
+# A launch is an interpreter starting and compiling the whole door first:
+# Voidrunner v1.7.0 took up to 7.4s to its first byte on Windows, one launch at a time.
+STARTUP = 20.0
 PATIENCE = 30.0  # a door still drawing after this is hung, not slow.
 WORKERS = 4  # panels are independent subprocesses; a gallery is 150+ of them.
 
@@ -130,6 +138,10 @@ WORKERS = 4  # panels are independent subprocesses; a gallery is 150+ of them.
 #        exactly two of them -- and a digit that lands on a transfer instead
 #        publishes a garrison preview under the service's caption.
 #
+#   `!`  press this key and photograph whatever is on the screen a moment
+#        later, without waiting for it to go quiet. Lunar Lander's flight is
+#        real time and redraws until the lander is down, so a key pressed in
+#        flight would otherwise never settle: `\r!p` launches and then pauses.
 #   `~`  the launch splash, as its last frame leaves it. Every other walk runs
 #        with `DOOR_SPLASH=0`, so a panel is the screen behind the splash
 #        and a launch costs no animation; this one turns the splash back on and
@@ -167,8 +179,32 @@ WALKS: dict[str, list[tuple[str, bytes]]] = {
         ("Engineering Yard", b"Y"),
         # The crew roster is behind the yard, not the deck: `K` from `Y`.
         ("Crew Roster", b"YK"),
+        # The specialists are behind the yard too, and each workshop behind them.
+        ("Specialist Workshops", b"YS"),
+        ("Workshop", b"YS1"),
+        # The futures exchange is behind the market. Signing an order returns
+        # to the exchange with the result in the status line (v1.6.0).
+        ("Futures Exchange", b"MX"),
+        ("Futures order", b"MX1"),
+        ("Futures Exchange, an order just signed", b"MX1SY"),
         ("Mission Board", b"B"),
         ("Contract Details", b"B1"),
+        # Since v1.6.0 an action's result rides in the next page's bottom border
+        # instead of a "Press any key" pause: accepting the first offer returns
+        # to the board with the status line drawn there. Accept is on the
+        # offer's last page, which can be page 1 or a later one; N past the
+        # last page stays on it.
+        ("Mission Board, a contract just accepted", b"B1" + b"N" * 8 + b"A"),
+        # Back on the deck the border has let that result go, and from 130
+        # columns the window beside the console lists it under RECENT (v1.7.1).
+        # The log lasts a session, so only a walk that sets a result and then
+        # moves on can show it.
+        ("Command Deck, after a result", b"B1" + b"N" * 8 + b"AB"),
+        # A delivery waiting for cargo adds the market's NEED column and its
+        # "Contracts need:" line, and a pilot who has docked elsewhere gets
+        # PRICE MEMORY under the table, which can take a page of its own.
+        ("Commodity Market, contracts and memory", b"M", "contracted"),
+        ("Commodity Market, contracts and memory, paged on", b"M" + b">" * 5, "contracted"),
         ("Navigation Chart", b"C"),
         ("Pilot Record", b"S", "played"),
         # The record's other four views, and the finale, are each one more key.
@@ -320,6 +356,39 @@ WALKS: dict[str, list[tuple[str, bytes]]] = {
         ("Your dossiers", b"O3?"),
         ("Your dossiers, a snapshot", b"O3?"),
         ("Help", b"?N%"),
+    ],
+    "lunar_lander": [
+        ("Mission briefing", b""),
+        # The Needle is the fourth mission of the second chapter, Highlands.
+        ("Mission briefing, a ranked mission", b"d4"),
+        ("Flight manual", b"?"),
+        ("Best pilots", b"2b"),
+        # v0.5.0's Pilot Record and its second tab, and the PROGRAM tab: the
+        # chapters wrap, so one step left from the first is the last.
+        ("Pilot Record", b"p"),
+        ("Pilot Record, achievements", b"pd"),
+        ("Program", b"a"),
+        ("Program, presets", b"an"),
+        # Launched, then paused: the flight HUD under the pause card. With the
+        # launch scene off (DOOR_LL_SCENES) the space only cuts thrust; it
+        # still gives the flight a beat before P pauses.
+        ("Flight paused", b"\r! !p"),
+        # Training with the engine off falls to the surface inside the patience
+        # window, and the debrief is still once it is drawn.
+        ("Lander down", b"\r"),
+        # v0.7.0's hidden Hopper, unlocked in the fixture: [V] on a ranked
+        # mission's briefing picks it (training has no choice of craft), and its
+        # flight panel reads HEAT where the LM's reads FUEL.
+        ("Mission briefing, the Hopper", b"d4v", "hopper"),
+        ("Flight paused, the Hopper", b"d4v\r! !p", "hopper"),
+        # v0.7.0's weekend specials, on a fixture pinned to a Saturday: the
+        # DAILIES tab is two chapters left of MARIA, 1 is the Maria daily and 2
+        # the Highlands one. The tab opens on the Maria daily, so its 1 redraws
+        # nothing and is pressed without waiting. A sample return starts above
+        # its ascent line and falls through it about ten seconds in, so the
+        # flight is photographed live a second after the launch scene ends.
+        ("Mission briefing, a weekend rendezvous", b"aa2", "weekend"),
+        ("Flight, a weekend sample return", b"aa1!\r! !", "weekend"),
     ],
 }
 
@@ -522,7 +591,7 @@ SHOWS: dict[str, dict[str, str]] = {
     "war_dialer": {
         # `painted` collapses runs of spaces, so the letter-spaced wordmark is
         # matched single-spaced; Fast mode draws no art and says it plainly.
-        "Masthead": {"*": "W A R D I A L E R", "fast": "WAR DIALER"},
+        "Masthead": {"*": "Rival crews", "fast": "WAR DIALER"},
         "Launch splash": "CONNECT 14400",
         "First visit": "FIRST VISIT",
         "While you were away": "WHILE YOU WERE AWAY",
@@ -585,6 +654,22 @@ SHOWS: dict[str, dict[str, str]] = {
         "Your dossiers, a snapshot": "Last-known intelligence",
         "Help": "HOW TO PLAY",
     },
+    "lunar_lander": {
+        "Mission briefing": "FLIGHT DIRECTOR",
+        "Mission briefing, a ranked mission": "THE NEEDLE",
+        "Flight manual": "FLIGHT MANUAL",
+        "Best pilots": "BEST PILOTS",
+        "Pilot Record": "PILOT RECORD",
+        "Pilot Record, achievements": "First Contact",
+        "Program": "Start a program",
+        "Program, presets": "NEW PROGRAM",
+        "Flight paused": "FLIGHT PAUSED",
+        "Lander down": "SIGNAL LOST",
+        "Mission briefing, the Hopper": "HOPPER",
+        "Flight paused, the Hopper": "HEAT",
+        "Mission briefing, a weekend rendezvous": "Weekend rendezvous",
+        "Flight, a weekend sample return": "ASCENT LINE",
+    },
 }
 
 # The presets in which a door plays its launch splash: the rest turn motion off,
@@ -611,10 +696,29 @@ PRESETS: dict[str, dict[str, dict]] = {
                    "plain": {"unicode_style": False},
                    "mono": {"unicode_style": True, "display": {"monochrome": True}},
                    "fast": {"unicode_style": True, "display": {"fast": True}}},
+    # Lunar Lander takes everything from the drop file: the glyph style and the
+    # colour depth a caller's terminal publishes; it refuses a drop file with
+    # no `door_api`. `node_id` makes the caller a ranked pilot, so the
+    # best-pilots board has the fixture's records on it.
+    "lunar_lander": {preset: {"door_api": 5, "node_id": "gallery-node", **extra} for preset, extra in {
+        "auto": {"unicode_style": True},
+        "256": {"unicode_style": True, "color_depth": "256"},
+        "16": {"unicode_style": True, "color_depth": "16"},
+        "plain": {"unicode_style": False}}.items()},
 }
+
+# Each door's default terminal sizes. Lunar Lander's floor is 80x24 (issue
+# #1542), a stated exception to the 40x12 floor the other doors share.
+# Voidrunner widens its console from 130 columns (v1.7.0), so it is pictured
+# at 132 as well.
+SIZES: dict[str, list[int]] = {"lunar_lander": [80, 132], "voidrunner": [80, 64, 40, 132]}
+HEIGHTS = {80: 24, 64: 20, 40: 12, 132: 50}
 
 
 DROP_USER_ID = 1  # the caller every panel is drawn for; display rows are keyed by it
+# A fixture's own environment for the door, as JSON beside its state: copied
+# with the fixture into every panel, so each launch of it sees the same values.
+FIXTURE_ENVIRONMENT = "gallery-env.json"
 
 
 def remove(path: pathlib.Path) -> None:
@@ -655,14 +759,23 @@ class Door:
     def __init__(self, door: pathlib.Path, state: pathlib.Path, width: int, height: int,
                  info_extra: dict, *, splash: bool = False) -> None:
         self.door = door
+        self.width, self.height = width, height
         self.size = f"{width}x{height}"
         env = dict(os.environ)
         env.update(NETBBS_DOOR_INFO=str(drop_file(state, width, height, info_extra)),
                    VOIDRUNNER_SAVE_DIR=str(state / "saves"),
                    WAR_DIALER_DB_PATH=str(state / "war-dialer.db"),
+                   DOOR_LL_DATA_DIR=str(state),
                    DOOR_SPLASH="1" if splash else "0",
                    DOOR_SCENES="0",
+                   # Lunar Lander's own switch for the same thing. From v0.7.2
+                   # its crash scene animates until a key, so a walk would
+                   # never see it go quiet.
+                   DOOR_LL_SCENES="0",
                    PYTHONIOENCODING="utf-8")
+        extra_env = state / FIXTURE_ENVIRONMENT
+        if extra_env.is_file():
+            env.update(json.loads(extra_env.read_text(encoding="utf-8")))
         self.proc = subprocess.Popen(
             [sys.executable, str(door)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.PIPE, env=env)
@@ -704,13 +817,16 @@ class Door:
         first-launch keys, where a door that asks one question fewer than the
         next door leaves a key with nothing to answer.
         """
-        answer = time.monotonic() + ANSWER
+        answer = time.monotonic() + (STARTUP if what == "startup" else ANSWER)
         deadline = time.monotonic() + PATIENCE
         while time.monotonic() < deadline:
             with self.lock:
                 quiet = time.monotonic() - self.spoke
                 answered = len(self.out) > since
-            if answered and quiet >= SETTLE:
+            # A screen just cleared is a screen still to come: Voidrunner v1.7.0
+            # clears at 132 columns and then spends most of a second on its wide
+            # canopy, which four panels at once stretched past SETTLE.
+            if answered and quiet >= SETTLE and not self.just_cleared():
                 return
             if not answered and time.monotonic() >= answer:
                 if not expect:
@@ -723,6 +839,18 @@ class Door:
             f"{self.door.name} {'never stopped drawing' if answered else 'printed nothing'} "
             f"after {what} at {self.size}:\n"
             f"{bytes(self.err).decode('utf-8', 'replace')[-800:]}")
+
+    def press_unsettled(self, key: bytes, *, wait: float = 1.0) -> None:
+        """Press one key and give the door a moment, without waiting for quiet.
+
+        For a real-time screen that never goes quiet by itself (`!`)."""
+        time.sleep(QUIET)
+        if self.proc.poll() is not None:
+            raise SystemExit(f"{self.door.name} had already exited (code "
+                             f"{self.proc.poll()}) when {key!r} was pressed at {self.size}")
+        self.proc.stdin.write(key)
+        self.proc.stdin.flush()
+        time.sleep(wait)
 
     def press(self, key: bytes, *, expect: bool = True) -> None:
         """Press one key and wait for the screen it is supposed to open.
@@ -888,6 +1016,11 @@ class Door:
         with self.lock:
             return bytes(self.out).decode("utf-8", "replace")
 
+    def just_cleared(self) -> bool:
+        """Whether the door's last clear has nothing drawn after it yet."""
+        raw = self.read()
+        return CLEAR in raw and not re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", last_screen(raw)).strip()
+
     def kill(self) -> None:
         """Leave nothing running behind a failed capture."""
         self.proc.kill()
@@ -959,6 +1092,10 @@ def capture(door: pathlib.Path, state: pathlib.Path, keys: bytes, width: int, he
                     raise SystemExit(f"`%` photographs where a walk stops, so it has "
                                      f"to end one: {keys!r}")
                 pages = running.press_pages(key)
+                index += 2
+                continue
+            if suffix == b"!":
+                running.press_unsettled(key)
                 index += 2
                 continue
             if suffix == b"*":
@@ -1039,10 +1176,21 @@ def _screen_rows(running: "Door") -> list[str]:
 
     Only the last page it drew. A door does not clear between screens, so the
     whole conversation is still on the wire, and an entry read out of an earlier
-    screen would send the walk somewhere else entirely.
+    screen would send the walk somewhere else entirely. Voidrunner's canopy
+    turns a page under the same sky by drawing the new panel from the top left,
+    without a clear, so the page starts at the last move home.
+
+    The page is painted on a blank terminal rather than split at its line
+    breaks. Since Voidrunner v1.7.0 a fight drains its bars in place once the
+    page is drawn, and the title bar sweeps across its own row; read as text,
+    every one of those frames ran on into a single row with the prompt.
     """
-    rows = [re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", row).strip()
-            for row in last_screen(running.read()).replace("\r\n", "\n").split("\n")]
+    page = last_screen(running.read()).split("\x1b[H")[-1]
+    screen = term.Screen(running.width, running.height)
+    screen.feed(page)
+    rows = ["".join(char for char, _ in cells).strip() for cells in screen.cells]
+    while rows and not rows[-1]:
+        rows.pop()
     opened = max((index for index, row in enumerate(rows) if row[:1] in ("\u256d", "+")), default=0)
     return [row.strip("\u2502\u2551|").strip() for row in rows[opened:]]
 
@@ -1134,8 +1282,7 @@ def build_voidrunner_combat(door_name: str, door: pathlib.Path, state: pathlib.P
                 if "[A] Accept" in " ".join(_screen_rows(running)):
                     break
                 running.press(b">")
-            running.press(b"A")
-            running.press(b"B")  # back to the board
+            running.press(b"A")  # since Voidrunner v1.6.0, straight back to the board
             running.press(b"B")  # back to the deck
             running.press(b"C")  # the chart
             letter = _entry_key(_screen_rows(running), re.escape(target))
@@ -1156,6 +1303,17 @@ def build_voidrunner_combat(door_name: str, door: pathlib.Path, state: pathlib.P
         return
     raise SystemExit("no adjacent bounty appeared on 16 opening boards; "
                      "the combat fixture could not be built")
+
+
+def build_voidrunner_laden(door_name: str, door: pathlib.Path, state: pathlib.Path) -> None:
+    """The combat fixture with cargo aboard, and nothing else changed.
+
+    The website's combat still wants a fight with something at stake: a hold
+    with a lot in it, and the Dump option that only a laden ship is offered.
+    `outclassed` has both, but raises its opponent in the save; this stops
+    before that, so every value on the screen is one play left there.
+    """
+    build_voidrunner_combat(door_name, door, state, stock_hold=True)
 
 
 def build_voidrunner_played(door_name: str, door: pathlib.Path, state: pathlib.Path) -> None:
@@ -1183,6 +1341,53 @@ def build_voidrunner_played(door_name: str, door: pathlib.Path, state: pathlib.P
     running.kill()  # the career on disk is what the panels copy
 
 
+def build_voidrunner_contracted(door_name: str, door: pathlib.Path, state: pathlib.Path) -> None:
+    """The played career with a delivery on the books, for the market's hints.
+
+    Since v1.6.0 the market shows a NEED column while a contract waits for
+    cargo, and PRICE MEMORY when the pilot remembers better quotes from another
+    station. `played` has docked at two stations; this accepts a delivery from
+    the board there, reading the board's own letters as the combat fixture
+    does. A board without a delivery, or two stations whose prices leave
+    nothing worth remembering, is retried with a fresh career.
+    """
+    for attempt in range(6):
+        build_voidrunner_played(door_name, door, state)
+        running = Door(door, state, 80, 24, {})
+        try:
+            running.settle()
+            running.press(b"B")  # the contract board
+            key = _entry_key(_screen_rows(running), r"DELIVERY")
+            if key is None:
+                running.kill()
+                continue
+            running.press(key.encode())  # the contract's own terms
+            for _ in range(8):
+                if "[A] Accept" in " ".join(_screen_rows(running)):
+                    break
+                running.press(b"N")  # the offer pages with N, not >
+            running.press(b"A")  # straight back to the board
+            if "ACTIVE" not in " ".join(_screen_rows(running)):
+                running.kill()
+                continue
+            running.press(b"B")  # the deck
+            running.press(b"M")
+            market = " ".join(_screen_rows(running))
+            for _ in range(5):
+                running.press(b">", expect=False)
+            market += " ".join(_screen_rows(running))
+            if "NEED" not in market or "PRICE MEMORY" not in market:
+                running.kill()
+                continue
+        except BaseException:
+            running.kill()
+            raise
+        running.kill()  # the career on disk is what the panels copy
+        return
+    raise SystemExit("6 careers gave no delivery with remembered prices; "
+                     "the contracted fixture could not be built")
+
+
 def build_voidrunner_retiring(door_name: str, door: pathlib.Path, state: pathlib.Path) -> None:
     """The played career, allowed to retire.
 
@@ -1204,10 +1409,57 @@ def build_voidrunner_retiring(door_name: str, door: pathlib.Path, state: pathlib
         save.write_text(json.dumps(data), encoding="utf-8")
 
 
+def build_lunar_lander_records(door_name: str, door: pathlib.Path, state: pathlib.Path) -> None:
+    """Pilot records with a few landings, so the best-pilots board is not empty.
+
+    Written through the door's own `Records`, which creates and checks the
+    schema, then filled in directly: a landing is minutes of flying."""
+    game = load_door(door)
+    state.mkdir(parents=True, exist_ok=True)
+    records = game.Records(state / "pilots.db")
+    try:
+        for user, handle, score in ((1, "Thiesi", 1840), (2, "Eagle", 2105), (3, "Kestrel", 1622)):
+            records.db.execute("INSERT INTO pilots VALUES (?,?,?)", ("gallery-node", user, handle))
+            records.db.execute("INSERT INTO scores VALUES (?,?,?,?,?)",
+                               ("gallery-node", user, "tranquility", score, user))
+        # Two earned achievements, so the record's second tab has some.
+        for key in ("land-1", "land-10"):
+            records.db.execute("INSERT INTO achievements VALUES (?,?,?,?)", ("gallery-node", 1, key, 1))
+    finally:
+        records.close()
+
+
+def build_lunar_lander_hopper(door_name: str, door: pathlib.Path, state: pathlib.Path) -> None:
+    """The base records, with the caller holding the achievement that unlocks the Hopper.
+
+    Squeaker (`every-limit`) is one landing at the edge of every limit at once,
+    which keys cannot fly on purpose, so its row is written as the game would."""
+    build_lunar_lander_records(door_name, door, state)
+    records = load_door(door).Records(state / "pilots.db")
+    try:
+        records.db.execute("INSERT INTO achievements VALUES (?,?,?,?)",
+                           ("gallery-node", DROP_USER_ID, "every-limit", 1))
+    finally:
+        records.close()
+
+
+def build_lunar_lander_weekend(door_name: str, door: pathlib.Path, state: pathlib.Path) -> None:
+    """The base records, on a Saturday: the dailies follow the host's clock, so
+    the weekend specials are reachable only on a weekend unless the game is told
+    the date (DOOR_LL_TODAY, v0.7.1's testing aid)."""
+    build_lunar_lander_records(door_name, door, state)
+    (state / FIXTURE_ENVIRONMENT).write_text(json.dumps({"DOOR_LL_TODAY": "2026-10-31"}), encoding="utf-8")
+
+
 FIXTURE_BUILDERS = {
+    ("lunar_lander", "base"): build_lunar_lander_records,
+    ("lunar_lander", "hopper"): build_lunar_lander_hopper,
+    ("lunar_lander", "weekend"): build_lunar_lander_weekend,
     ("voidrunner", "outclassed"): build_voidrunner_outclassed,
     ("voidrunner", "combat"): build_voidrunner_combat,
+    ("voidrunner", "laden"): build_voidrunner_laden,
     ("voidrunner", "played"): build_voidrunner_played,
+    ("voidrunner", "contracted"): build_voidrunner_contracted,
     ("voidrunner", "retiring"): build_voidrunner_retiring,
 }
 
@@ -1458,16 +1710,17 @@ preset. Attach this page to any pull request that changes a screen.</p>
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("door", choices=sorted(WALKS))
-    parser.add_argument("--widths", type=int, nargs="+", default=[80, 64, 40],
-                        help="terminal widths to render (the supported floor is 40)")
+    parser.add_argument("--widths", type=int, nargs="+",
+                        help="terminal widths to render (default 80 64 40, the supported floor; "
+                             "80 132 for Lunar Lander, whose floor is 80x24; 80 64 40 132 for Voidrunner)")
     parser.add_argument("--out", type=pathlib.Path, default=ROOT / "build" / "gallery")
     parser.add_argument("--fresh", action="store_true", help="rebuild the cached fixture first")
     parser.add_argument("--open", action="store_true", help="open the page when it is written")
     args = parser.parse_args()
 
-    heights = {80: 24, 64: 20, 40: 12}
+    widths = args.widths or SIZES.get(args.door, [80, 64, 40])
     out_dir = args.out.expanduser().resolve()
-    target = build(args.door, args.widths, heights, out_dir, args.fresh)
+    target = build(args.door, widths, HEIGHTS, out_dir, args.fresh)
     print(f"wrote {target}")
     if args.open:
         webbrowser.open(target.as_uri())

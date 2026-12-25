@@ -16,6 +16,8 @@ Checks, in order of how often they have actually caught something:
 * **Encoding**: the charset meta must be present, because Apache serves these
   with no charset of its own; mojibake means it was lost.
 * **Outbound links** still resolving.
+* **The sitemap** (`web/sitemap.xml`) lists exactly the pages below, and
+  `robots.txt` names it.
 
 Exits non-zero if anything failed, so it can gate a deploy.
 """
@@ -37,7 +39,17 @@ PAGES = {
     "files.html": "https://www.netbbs.org/files.html",
     "doors.html": "https://www.netbbs.org/doors.html",
     "mrc.html": "https://www.netbbs.org/mrc.html",
+    "voidrunner.html": "https://www.netbbs.org/voidrunner.html",
+    "war-dialer.html": "https://www.netbbs.org/war-dialer.html",
+    "retro-trivia.html": "https://www.netbbs.org/retro-trivia.html",
+    "karst41.html": "https://www.netbbs.org/karst41.html",
+    "lunar-lander.html": "https://www.netbbs.org/lunar-lander.html",
 }
+SITEMAP = "https://www.netbbs.org/sitemap.xml"
+ROBOTS = "https://www.netbbs.org/robots.txt"
+WEB = Path(__file__).resolve().parent.parent / "web"
+LOC = re.compile(r"<loc>([^<]*)</loc>")
+
 VOID = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link",
         "meta", "param", "source", "track", "wbr"}
 
@@ -99,7 +111,9 @@ def captures(text: str):
     invisible to the audit -- which would let every terminal check silently
     pass on nothing.
     """
-    for body_match in re.finditer(r'<pre class="term-body">(.*?)</pre>', text, re.S):
+    for body_match in re.finditer(
+            r'<pre\b(?=[^>]*\bclass="[^"]*\bterm-body\b[^"]*")[^>]*>(.*?)</pre>',
+            text, re.S):
         before = text[:body_match.start()]
         # The *enclosing* shot, not the `term-bar` div that sits between it
         # and the body: match on the class token, never on position.
@@ -149,7 +163,16 @@ def check(label: str, raw: bytes) -> bool:
 
     shots = list(captures(text))
     print(f"  terminal captures   : {len(shots)}")
-    if not shots:
+    concept_art = '<meta name="netbbs-capture-kind" content="concept-art">' in text
+    if concept_art:
+        # Unreleased-game pages deliberately have no simulated gameplay.
+        # An explicit declaration may replace captures only with labelled art.
+        labelled_art = bool(re.search(
+            r'<figure class="concept-art">.*?<img\b.*?<figcaption>[^<]*concept art[^<]*</figcaption>',
+            text, re.S))
+        print(f"  concept art page    : {'ok' if labelled_art and not shots else 'invalid'}")
+        ok &= labelled_art and not shots
+    elif not shots:
         print("      ! no captures found -- every terminal check below was skipped")
         ok = False
     for title, classes, body in shots:
@@ -177,6 +200,24 @@ def check(label: str, raw: bytes) -> bool:
     return ok
 
 
+def check_sitemap(sitemap: bytes, robots: bytes, *, quiet: bool = False) -> bool:
+    """The sitemap must name every page in PAGES and nothing else."""
+    say = (lambda _line: None) if quiet else print
+    say("===== sitemap =====")
+    listed = [html.unescape(u) for u in LOC.findall(sitemap.decode("utf-8"))]
+    missing = sorted(set(PAGES.values()) - set(listed))
+    extra = sorted(set(listed) - set(PAGES.values()))
+    dupes = sorted({u for u in listed if listed.count(u) > 1})
+    named = f"Sitemap: {SITEMAP}" in robots.decode("utf-8").splitlines()
+    say(f"  urls listed         : {len(listed)}")
+    say(f"  missing             : {', '.join(missing) or 'none'}")
+    say(f"  not a known page    : {', '.join(extra) or 'none'}")
+    say(f"  listed twice        : {', '.join(dupes) or 'none'}")
+    say(f"  robots.txt names it : {'yes' if named else 'NO'}")
+    say("")
+    return not (missing or extra or dupes) and named
+
+
 def self_test() -> None:
     """Prove the detectors still detect.
 
@@ -192,10 +233,16 @@ def self_test() -> None:
         raise AssertionError("MOJIBAKE matches correctly-encoded text")
     sample = ('<div class="term shot shot-tall"><div class="term-bar">'
               '<span class="term-title">t</span></div>'
-              '<pre class="term-body">x</pre></div>')
+              '<pre class="term-body" tabindex="0" aria-label="screen">x</pre></div>')
     found = list(captures(sample))
     if [(t, sorted(c)) for t, c, _ in found] != [("t", ["shot", "shot-tall", "term"])]:
         raise AssertionError(f"capture discovery broke: {found}")
+    robots = f"Sitemap: {SITEMAP}\n".encode()
+    one = "".join(f"<url><loc>{u}</loc></url>" for u in PAGES.values())
+    if not check_sitemap(one.encode(), robots, quiet=True):
+        raise AssertionError("sitemap check rejects a complete sitemap")
+    if check_sitemap(one.replace(PAGES["doors.html"], "x").encode(), robots, quiet=True):
+        raise AssertionError("sitemap check accepts a sitemap missing a page")
 
 
 def main() -> int:
@@ -210,6 +257,8 @@ def main() -> int:
     if args.local:
         for path in args.local:
             ok &= check(str(path), path.read_bytes())
+        ok &= check_sitemap((WEB / "sitemap.xml").read_bytes(),
+                            (WEB / "robots.txt").read_bytes())
         return 0 if ok else 1
 
     texts = []
@@ -217,6 +266,9 @@ def main() -> int:
         raw = urllib.request.urlopen(url, timeout=30).read()
         texts.append(raw.decode("utf-8"))
         ok &= check(label, raw)
+
+    ok &= check_sitemap(urllib.request.urlopen(SITEMAP, timeout=30).read(),
+                        urllib.request.urlopen(ROBOTS, timeout=30).read())
 
     if not args.skip_links:
         print("===== outbound links =====")

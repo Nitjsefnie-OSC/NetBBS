@@ -9,9 +9,10 @@ from __future__ import annotations
 from typing import Awaitable, Callable
 
 from netbbs.access_map import LevelContext, level_context
-from netbbs.auth.users import User, get_user_by_id
+from netbbs.auth.users import User, acting_person_label, get_user_by_id
 from netbbs.chat.moderation import (
     ChannelRestriction,
+    ChatModerationError,
     list_active_channel_restrictions,
     unban_user,
     unmute_user,
@@ -30,6 +31,15 @@ from netbbs.chat.channels import (
     update_channel,
 )
 from netbbs.chat.hub import ChatHub
+from netbbs.chat.membership import (
+    MembershipEntry,
+    MembershipError,
+    add_member,
+    is_member,
+    membership_entries,
+    remove_member,
+    revoke_invitation,
+)
 from netbbs.communities import get_community
 from netbbs.link.boards import LinkContext
 from netbbs.link.channels import (
@@ -63,6 +73,7 @@ from netbbs.mrc.settings import (
 from netbbs.net.char_input import HELP_KEY, reject_unhandled_key
 from netbbs.net.confirm import prompt_yes_no
 from netbbs.net.help_overlay import show_menu_help
+from netbbs.net.live_access import recheck_visits
 from netbbs.net.location import crumbs, entered, located
 from netbbs.net.picker import ListColumn
 from netbbs.net.resource_editor import (
@@ -188,8 +199,10 @@ async def _channel_menu(
         elif choice == HELP_KEY:
             await show_menu_help(
                 session, "Chat channels help", _CHANNEL_MENU,
-                about="Add chat channels and change or remove existing ones. Pick a channel from the "
-                      "list to edit it.",
+                about="Chat channels on this node, carried Linked and MRC-bridged ones included. List "
+                      "opens a channel on its own screen: its fields change who may join and how it is "
+                      "listed, in force once saved; its actions show mutes and bans and the moderation "
+                      "history, schedule Notices, Link it, bridge it to MRC or delete it.",
                 header_color=header_color, unicode_style=unicode_style,
             )
             await _draw_channel_menu(session, description_level, redraw_in_place, unicode_style, collapsed, header_color)
@@ -250,9 +263,8 @@ def _channel_field_specs(
             prompt=_int_field("min_level", "Minimum level"),
             brief="Level required to join",
             help=(
-                "The permission level a caller needs to join this channel. Unlike boards/"
-                "file areas, a channel's own level never inherits from its Community -- "
-                "always a plain number, 0 meaning no gate."
+                "The level a caller needs to see and join this channel. Never taken from its "
+                "Community. 0: no level gate."
             ),
             section="Access",
         ),
@@ -262,9 +274,8 @@ def _channel_field_specs(
             prompt=_min_age_field("min_age", "age_requirement"),
             brief="Minimum caller age required",
             help=(
-                "The minimum caller age required to join this channel, checked against a "
-                "caller's own birthdate (Your profile › Name & details) even if they've "
-                "chosen not to show it publicly. 'none' means no age gate."
+                "The minimum age to join this channel, checked against a caller's birthdate even if "
+                "they keep it private. 'none' uses its Community's default, or no gate outside one."
             ) + _VERIFIED_AGE_HELP,
             section="Access",
         ),
@@ -274,7 +285,7 @@ def _channel_field_specs(
             render=lambda d: _name_requirement_label(d.get("name_requirement")),
             prompt=_name_requirement_field(),
             step=_name_requirement_step(),
-            help=_NAME_REQUIREMENT_HELP,
+            help=_NAME_REQUIREMENT_HELP + " 'none' uses its Community's rule.",
             brief="How chatters must be identified",
             section="Access",
         ),
@@ -287,9 +298,9 @@ def _channel_field_specs(
             ),
             brief="Parent community, if any",
             help=(
-                "The Community this channel belongs to, if any -- a channel inside a "
-                "Community can inherit its default age/name-requirement settings instead of "
-                "each needing its own. 'none' keeps it outside every Community."
+                "The Community it is listed under in Topics. A Min age or Name requirement left at "
+                "'none' then takes that Community's default; its level never does. 'none': outside "
+                "every Community, still in the main channel list."
             ),
             section="Organization",
         ),
@@ -304,8 +315,8 @@ def _channel_field_specs(
             ),
             brief="Where it's grouped in listings",
             help=(
-                "Where this channel is grouped when browsing listings -- purely "
-                "organizational, has no effect on who can join."
+                "The folder it is listed in when callers browse channels (Content > Categories). Has "
+                "no effect on who can join. 'none': listed at the top level."
             ),
             section="Organization",
         ),
@@ -333,8 +344,13 @@ def _channel_field_specs(
             key="members_only", label="Members-only",
             render=lambda d: "yes" if d.get("members_only") else "no",
             prompt=bool_field("members_only"), step=bool_step("members_only"),
-            brief="Only invited members may join",
-            help="When on, a caller can only join via an invite from an existing member -- browsing to it isn't enough.",
+            brief="Only its members may join",
+            help=(
+                "When on, a caller needs to be on the channel's member list, or have an invite from "
+                "an existing member or a moderator. Its entry list adds and removes people. "
+                "SysOps, and moderators who may manage its members, can enter without being listed; "
+                "everyone inside sees them come in."
+            ),
             section="Membership",
         ),
         FieldSpec(
@@ -345,8 +361,8 @@ def _channel_field_specs(
             brief="Members can invite others too",
             help=(
                 "When on, any regular member can invite someone else, not just a moderator/"
-                "SysOp. Most relevant when Members-only is also on, since that's the only "
-                "way new members can join at all."
+                "SysOp. Most relevant when Members-only is also on: without it, only they and "
+                "the entry list let anyone new in."
             ),
             section="Membership",
         ),
@@ -533,6 +549,15 @@ async def _channel_screen(
     see occupancy, says what a rename does to anyone inside instead."""
     with entered(session, sanitize_text(existing.name) if existing is not None else "Create chat channel"):
         current: dict = {"channel": existing, "mrc": None}
+
+        async def _open_empty_list(channel: Channel) -> None:
+            # Issue #1629: a members-only channel with nobody on its list
+            # admits no caller, so the list opens, saying so.
+            if channel.members_only and not await lane.run(membership_entries, channel):
+                # Whoever is inside goes now, not once this screen is left (issue #1625).
+                await recheck_visits(lane)
+                await _channel_members_screen(session, lane, actor, channel, chat_hub=chat_hub)
+
         own_fingerprint = link_context.node_identity.fingerprint if link_context is not None else None
 
         async def save(draft: dict) -> Channel:
@@ -559,6 +584,7 @@ async def _channel_screen(
                     community_id=draft["community_id"], age_requirement=draft["age_requirement"], creator=actor,
                 )
                 _announce_line(session, f"Created chat channel {created.name!r}.")
+                await _open_empty_list(created)
                 return created
             updated = await lane.run(
                 update_channel,
@@ -580,6 +606,8 @@ async def _channel_screen(
                     # The bridge caches the mapped channel's name for hub
                     # delivery; a rename must reach it now (issue #275).
                     await mrc_bridge.refresh_channel_mappings()
+            if not channel.members_only:
+                await _open_empty_list(updated)
             return updated
 
         def _act(run: Callable[[Channel], Awaitable[bool | None]]):
@@ -607,6 +635,10 @@ async def _channel_screen(
 
         async def _restrictions(channel: Channel) -> bool:
             await _channel_restrictions_screen(session, lane, actor, channel)
+            return False
+
+        async def _members(channel: Channel) -> bool:
+            await _channel_members_screen(session, lane, actor, channel, chat_hub=chat_hub)
             return False
 
         async def _link(channel: Channel) -> bool:
@@ -687,6 +719,7 @@ async def _channel_screen(
             )
             actions = [
                 DetailAction("d", menu_key("D", "elete"), _act(_delete), brief="Permanently remove this channel"),
+                DetailAction("e", menu_key("E", "ntry list"), _act(_members), brief="Its members and who is invited"),
                 DetailAction("r", menu_key("R", "estrictions"), _act(_restrictions), brief="Active mutes and bans"),
                 DetailAction("h", menu_key("H", "istory"), _act(_history), brief="Its moderators and what they did"),
                 DetailAction("n", menu_key("N", "otices"), _act(_announcements),
@@ -766,6 +799,11 @@ async def _list_channels_screen(
         columns=_CHANNEL_COLUMNS,
         column_values_of=lambda c: _channel_columns(c, effective[c.id], c.channel_id in to_review),
         title="Chat channels", own=True,
+        help_about=(
+            'Every channel: the level to join, its access (open, members for members-only, hidden) '
+            'and its gates. Gates: 18+ an age, name a verified name, name+ one shown. Pick one to '
+            'open its screen.'
+        ),
         empty_message="No chat channels yet.",
         linked_of=lambda c: c.id in linked_channels,  # issue #1104
         redraw_in_place=await lane.run(redraw_in_place_enabled, actor),
@@ -985,40 +1023,49 @@ async def _channel_restrictions_screen(session: Session, lane: DatabaseLane, act
     established (see this module's own docstring) for the identical
     reason.
     """
-    def _load(db: Database) -> tuple[list[ChannelRestriction], dict[int, str], str | None, str | None]:
+    def _load(
+        db: Database,
+    ) -> tuple[list[ChannelRestriction], dict[int, str], dict[int, str], str | None, str | None]:
         restrictions = list_active_channel_restrictions(db, channel)
-        user_ids = {r.user_id for r in restrictions} | {r.imposed_by_user_id for r in restrictions}
         usernames: dict[int, str] = {}
-        for user_id in user_ids:
+        for user_id in {r.user_id for r in restrictions}:
             resolved = get_user_by_id(db, user_id)
             usernames[user_id] = resolved.username if resolved is not None else "(deleted account)"
+        imposers = {
+            r.id: sanitize_text(acting_person_label(db, r.imposed_by_user_id, r.imposed_by_label))
+            for r in restrictions
+        }
         display_format, display_timezone = resolve_display_preferences(db)
-        return restrictions, usernames, display_format, display_timezone
+        return restrictions, usernames, imposers, display_format, display_timezone
 
     def _name_of(r: ChannelRestriction, usernames: dict[int, str]) -> str:
         return f"{r.kind} -- {usernames[r.user_id]}"
 
     def _description_of(
-        r: ChannelRestriction, usernames: dict[int, str], display_format: str | None, display_timezone: str | None
+        r: ChannelRestriction, imposers: dict[int, str], display_format: str | None, display_timezone: str | None
     ) -> str:
         if r.expires_at is None:
             expiry = "indefinite"
         else:
             expiry = f"until {format_for_display(r.expires_at, override_format=display_format, override_timezone=display_timezone)}"
-        by = f"by {usernames[r.imposed_by_user_id]}"
+        by = f"by {imposers[r.id]}"
         reason = f" -- {sanitize_text(r.reason)}" if r.reason else ""
         return f"{expiry} ({by}){reason}"
 
     last_stable_id: int | None = None
     while True:
-        restrictions, usernames, display_format, display_timezone = await lane.run(_load)
+        restrictions, usernames, imposers, display_format, display_timezone = await lane.run(_load)
 
         selected = await pick_item(
             session, restrictions,
             name_of=lambda r: _name_of(r, usernames),
             stable_id_of=lambda r: r.id,
-            description_of=lambda r: _description_of(r, usernames, display_format, display_timezone),
+            description_of=lambda r: _description_of(r, imposers, display_format, display_timezone),
             title=f"Restrictions on {channel.name!r}",
+            help_about=(
+                'Active mutes and bans in this channel: when each ends, who imposed it and why. Picking '
+                'one asks, then lifts it at once.'
+            ),
             empty_message="No active mute/ban restrictions on this chat channel.",
             redraw_in_place=await lane.run(redraw_in_place_enabled, actor),
             unicode_style=await lane.run(unicode_style_enabled, actor),
@@ -1048,11 +1095,120 @@ async def _channel_restrictions_screen(session: Session, lane: DatabaseLane, act
             _announce_line(session, colored("That account no longer exists.", fg_color=MUTED_COLOR))
             continue
 
-        if selected.kind == "mute":
-            await lane.run(unmute_user, channel, target, unmuted_by=actor)
-        else:
-            await lane.run(unban_user, channel, target, unbanned_by=actor)
+        try:
+            if selected.kind == "mute":
+                await lane.run(unmute_user, channel, target, unmuted_by=actor)
+            else:
+                await lane.run(unban_user, channel, target, unbanned_by=actor)
+        except ChatModerationError as exc:  # the channel was deleted meanwhile (issue #1626)
+            _announce_line(session, colored(f"Not lifted: {exc}.", fg_color=MUTED_COLOR))
+            return
         _announce_line(session, f"Lifted the {selected.kind} on {target_label!r}.")
+
+
+async def _channel_members_screen(
+    session: Session, lane: DatabaseLane, actor: User, channel: Channel, *, chat_hub: ChatHub | None,
+) -> None:
+    """`[E]ntry list` (issue #1629): the channel's member list and the
+    invitations still open, where a SysOp adds and removes people without
+    being in the channel. It opens by itself when a channel becomes
+    members-only with nobody on its list, which no caller could enter."""
+    from netbbs.net.admin_users import _pick_target_user
+    from netbbs.net.chat_flow import put_out_former_member
+
+    shown = {"format": None, "timezone": None}
+
+    def _load(db: Database) -> list[MembershipEntry]:
+        shown["format"], shown["timezone"] = resolve_display_preferences(db)
+        return membership_entries(db, channel)
+
+    async def refresh() -> list[MembershipEntry]:
+        return await lane.run(_load)
+
+    def _when(stamp: str) -> str:
+        return format_for_display(stamp, override_format=shown["format"], override_timezone=shown["timezone"])
+
+    def _about(entry: MembershipEntry) -> str:
+        if not entry.invited:
+            return f"member since {_when(entry.since)} (added by {entry.by_username})"
+        until = f"until {_when(entry.expires_at)}" if entry.expires_at else "with no end"
+        return f"invited by {entry.by_username}, {until}"
+
+    async def add() -> list[MembershipEntry]:
+        target = await _pick_target_user(session, lane, actor, title=f"Add a member to {sanitize_text(channel.name)}")
+        if target is not None:
+            if await lane.run(is_member, channel, target):
+                _announce_line(session, f"{target.username} is a member already.")
+            else:
+                try:
+                    await lane.run(add_member, channel, target, granted_by=actor)
+                except MembershipError as exc:  # the channel was deleted meanwhile (issue #1626)
+                    _announce_line(session, colored(f"Not added: {exc}.", fg_color=MUTED_COLOR))
+                else:
+                    _announce_line(session, f"{target.username} is now a member of {channel.name!r}.")
+        return await refresh()
+
+    last_stable_id: int | None = None
+    while True:
+        entries = await refresh()
+        preamble = ""
+        if channel.members_only and not entries:
+            preamble = (
+                "This channel is members-only and nobody is on its list, so no caller can enter it yet. "
+                "Add the people it is for, or invite them from inside with /invite."
+            )
+        elif not channel.members_only:
+            preamble = "This channel is open: anyone who passes its other gates may enter, on this list or not."
+        selected = await pick_item(
+            session, entries,
+            name_of=lambda e: e.username,
+            stable_id_of=lambda e: -e.user_id if e.invited else e.user_id,
+            description_of=_about,
+            title="Entry list", preamble=preamble,
+            help_about=(
+                "The people on this channel's member list, then those invited who have not come in yet. "
+                "Picking one asks, then takes them off the list or withdraws the invitation. SysOps, and "
+                "moderators who may manage its members, can enter without being listed."
+            ),
+            empty_message="Nobody is on the member list.",
+            refresh=refresh, live_keys={"a": add},
+            live_nav=(MenuEntry(label=menu_key("A", "dd a member"), brief="Put someone on the list"),),
+            description_level=await lane.run(menu_description_level, actor),
+            redraw_in_place=await lane.run(redraw_in_place_enabled, actor),
+            unicode_style=await lane.run(unicode_style_enabled, actor),
+            collapsed=await lane.run(breadcrumb_collapsed_enabled, actor),
+            accent_color=await lane.run(effective_accent_color_256),
+            header_color=await lane.run(effective_header_color_256),
+            start_stable_id=last_stable_id,
+        )
+        if selected is None:
+            return
+        last_stable_id = -selected.user_id if selected.invited else selected.user_id
+        name = sanitize_text(selected.username)
+        question = f"Withdraw {name}'s invitation?" if selected.invited else f"Take {name} off the member list?"
+        if not await prompt_yes_no(session, question, default=False):
+            _announce_line(session, "Cancelled.")
+            continue
+        target = await lane.run(get_user_by_id, selected.user_id)
+        if target is None:
+            _announce_line(session, colored("That account no longer exists.", fg_color=MUTED_COLOR))
+            continue
+        if selected.invited:
+            try:
+                await lane.run(revoke_invitation, channel, target, revoked_by=actor)
+            except MembershipError:  # accepted or expired meanwhile
+                _announce_line(session, colored("That invitation is no longer open.", fg_color=MUTED_COLOR))
+            else:
+                _announce_line(session, f"Withdrew {name}'s invitation.")
+            continue
+        try:
+            await lane.run(remove_member, channel, target, removed_by=actor)
+        except MembershipError as exc:  # as when adding
+            _announce_line(session, colored(f"Not removed: {exc}.", fg_color=MUTED_COLOR))
+            return
+        _announce_line(session, f"{name} is no longer a member of {channel.name!r}.")
+        if chat_hub is not None:
+            await put_out_former_member(lane, chat_hub, channel, target)
 
 
 def _link_channel_field_specs() -> list[FieldSpec]:
@@ -1067,7 +1223,11 @@ def _link_channel_field_specs() -> list[FieldSpec]:
             render=lambda d: _optional_int_label(d.get("default_min_level")),
             prompt=_optional_int_field("default_min_level", "Recommended minimum level"),
             brief="Sent to peers as a default",
-            help="Recommends a minimum level to peers that don't set their own. 'none' sends no recommendation.",
+            help=(
+                "The level a node that starts carrying this channel gives its copy; its SysOp can "
+                "change it there. Signed into the channel's Link record on Save, so it cannot be "
+                "changed afterwards. 'none': no recommendation, so their copy starts at 0."
+            ),
         ),
         FieldSpec(
             key="default_min_age",
@@ -1075,7 +1235,7 @@ def _link_channel_field_specs() -> list[FieldSpec]:
             render=lambda d: _optional_int_label(d.get("default_min_age")),
             prompt=_min_age_field("default_min_age"),
             brief="Sent to peers as a default",
-            help="Recommends a minimum caller age to peers that don't set their own.",
+            help="The minimum age a carrying node's copy starts with. Fixed on Save. 'none': no age gate.",
         ),
         FieldSpec(
             key="default_name_requirement",
@@ -1084,7 +1244,7 @@ def _link_channel_field_specs() -> list[FieldSpec]:
             prompt=_name_requirement_field("default_name_requirement"),
             step=_name_requirement_step("default_name_requirement"),
             brief="Sent to peers as a default",
-            help=_NAME_REQUIREMENT_HELP + " Recommended to peers that don't set their own.",
+            help="The name requirement a carrying node's copy starts with. Fixed on Save. " + _NAME_REQUIREMENT_HELP,
         ),
     ]
 

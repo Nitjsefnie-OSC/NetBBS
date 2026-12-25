@@ -387,7 +387,8 @@ def test_configured_link_realtime_listener_accepts_a_real_noise_session(tmp_path
             real_identity = load_or_bootstrap_node_identity(config.identity_dir, label=config.node_name)
             dialer_identity = bootstrap_node_identity("realtime-dialer")
 
-            reader, writer = await asyncio.open_connection("127.0.0.1", port(12405))
+            # Telnet starts first, this listener a moment later.
+            reader, writer = await _open_connection_when_ready("127.0.0.1", port(12405))
             try:
                 remote, ciphers = await establish_noise_xx_initiator(reader, writer, dialer_identity)
             finally:
@@ -448,7 +449,7 @@ def test_a_live_realtime_session_is_owned_and_gathered_cleanly_on_node_shutdown(
         try:
             await _open_connection_when_ready("127.0.0.1", port(12420))  # node fully up
 
-            reader, writer = await asyncio.open_connection("127.0.0.1", port(12422))
+            reader, writer = await _open_connection_when_ready("127.0.0.1", port(12422))
             remote, ciphers = await establish_noise_xx_initiator(reader, writer, dialer_identity)
 
             # Prove this is a genuinely live, still-open session (not just
@@ -1139,6 +1140,26 @@ def test_no_listener_started_raises_startup_error(tmp_path, monkeypatch):
             await run(config)
 
     asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("broken, said", [
+    (None, "asyncssh is not installed (pip install netbbs[ssh])"),
+    ('Shared object "libssl.so.3" not found', 'asyncssh can\'t be loaded: '
+     'Shared object "libssl.so.3" not found (on NetBSD, set LD_LIBRARY_PATH=/usr/pkg/lib'),
+])
+def test_ssh_that_cannot_be_loaded_says_why(tmp_path, monkeypatch, caplog, broken, said):
+    """Issue #1664: a library path missing on NetBSD read as a missing package."""
+    monkeypatch.delitem(sys.modules, "asyncssh", raising=False)
+    if broken is None:
+        monkeypatch.setitem(sys.modules, "asyncssh", None)
+    else:
+        (tmp_path / "asyncssh.py").write_text(f"raise ImportError({broken!r})", encoding="utf-8")
+        monkeypatch.syspath_prepend(str(tmp_path))
+    config = _config(tmp_path, telnet=TransportConfig(False, "127.0.0.1", 0),
+                     ssh=TransportConfig(True, "127.0.0.1", 0), web=TransportConfig(False, "127.0.0.1", 0))
+    with pytest.raises(StartupError, match="no interactive listener actually started"):
+        asyncio.run(run(config))
+    assert f"SSH is enabled in configuration but {said}" in caplog.text
 
 
 def test_ssh_import_failure_other_than_missing_asyncssh_propagates(tmp_path, monkeypatch):

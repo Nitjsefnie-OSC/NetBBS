@@ -22,7 +22,7 @@ from netbbs.link.events import CHAT_BOT_PRIVATE_CAPABILITY, LINK_CAPABILITIES, b
 from netbbs.link.protocol import LinkProtocolError, build_bot_frame
 from netbbs.net import chat_flow
 from netbbs.timeutil import utc_iso, utc_now_iso
-from tests.test_bot_runtime import FakeSession, eventually, next_line
+from tests.test_bot_runtime import CROSS_PROCESS_TIMEOUT, FakeSession, eventually, next_line
 from tests.test_chat_bots import sysop, alice, channel  # noqa: F401
 from tests.test_chat_flow_moderation import db, lane, hub, presence, mailbox, history  # noqa: F401
 
@@ -112,7 +112,7 @@ def test_private_requests_and_answers_through_the_real_chat_loop(db, lane, hub, 
         async def say(text, needle):
             session.input.put_nowait(text)
             try:
-                await eventually(lambda: needle in _plain(session), timeout=8)
+                await eventually(lambda: needle in _plain(session))
             except TimeoutError:
                 raise AssertionError(_plain(session)[-1500:])
 
@@ -168,7 +168,7 @@ def test_private_requests_and_answers_through_the_real_chat_loop(db, lane, hub, 
             # A name no bot has stays a person's name.
             await say("/msg Nobody.bot hi", "Nobody.bot")
             session.input.put_nowait("/quit")
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, CROSS_PROCESS_TIMEOUT)
         finally:
             if task and not task.done():
                 task.cancel()
@@ -183,16 +183,18 @@ def test_private_flags_on_the_wire_are_bounded():
     assert build_bot_frame("bot_request", {**base, "private": True}).payload["private"] is True
     build_bot_frame("bot_request", {**base, "private": True, "access": {"level": 1, "authenticated": True}})
     build_bot_frame("bot_result", {"request_id": "r", "error": "", "private": {"text": "x" * 500}})
-    for kind, payload in (
-        ("bot_request", {**base, "private": False}),
-        ("bot_request", {**base, "other": 1}),
-        ("bot_result", {"request_id": "r", "error": "", "private": {"text": "x" * 501}}),
-        ("bot_result", {"request_id": "r", "error": "", "private": {"text": "  "}}),
-        ("bot_result", {"request_id": "r", "error": "", "private": "bare text"}),
-        ("bot_result", {"request_id": "r", "error": "", "private": {"text": "x", "to": "someone"}}),
-        ("bot_result", {"request_id": "r", "error": "refused", "private": {"text": "x"}}),
+    for kind, payload, reason in (
+        ("bot_request", {**base, "private": False}, "private must be true when present"),
+        ("bot_request", {**base, "other": 1}, "needs channel_id, bot, caller and text"),
+        ("bot_result", {"request_id": "r", "error": "", "private": {"text": "x" * 501}}, "1-500 characters"),
+        ("bot_result", {"request_id": "r", "error": "", "private": {"text": "  "}}, "1-500 characters"),
+        ("bot_result", {"request_id": "r", "error": "", "private": "bare text"}, "must contain exactly text"),
+        ("bot_result", {"request_id": "r", "error": "", "private": {"text": "x", "to": "someone"}},
+         "must contain exactly text"),
+        ("bot_result", {"request_id": "r", "error": "refused", "private": {"text": "x"}},
+         "a private answer or an error, not both"),
     ):
-        with pytest.raises(LinkProtocolError):
+        with pytest.raises(LinkProtocolError, match=reason):
             build_bot_frame(kind, payload)
 
 

@@ -54,6 +54,7 @@ from __future__ import annotations
 
 from netbbs.auth.users import (
     MIN_REGISTRATION_PASSWORD_LENGTH,
+    PASSWORD_TOO_SHORT,
     AuthError,
     User,
     UserManagementError,
@@ -149,7 +150,10 @@ async def manage_password_screen(session: Session, lane: DatabaseLane, target: U
                 ))
             await show_menu_help(
                 session, "Password help", help_entries,
-                about=f"The password that signs in to {possessive} account.",
+                about=(
+                    f"Whether {possessive} account has a password, and how many SSH keys can sign in to it. "
+                    "A new password applies from the next sign-in; sessions already signed in stay."
+                ),
                 unicode_style=await lane.run(unicode_style_enabled, changed_by),
             )
         else:
@@ -191,7 +195,7 @@ async def _change_password(
         announce(session, "Cancelled -- nothing changed.", tone="muted")
         return target
     if self_service and len(first) < MIN_REGISTRATION_PASSWORD_LENGTH:
-        announce(session, f"Password must be at least {MIN_REGISTRATION_PASSWORD_LENGTH} characters -- nothing changed.", tone="error")
+        announce(session, f"{PASSWORD_TOO_SHORT.rstrip('.')} -- nothing changed.", tone="error")
         return target
     await write_prompt(session, "Confirm new password: ")
     second = await session.read_line(echo=False)

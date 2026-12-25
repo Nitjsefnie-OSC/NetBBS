@@ -64,7 +64,7 @@ from netbbs.rendering import (
 )
 from netbbs.storage.database import Database
 from netbbs.storage.execution import DatabaseLane
-from netbbs.timeutil import format_for_display, parse_utc_iso, utc_now_iso
+from netbbs.timeutil import content_date_for_display, parse_utc_iso, utc_now_iso
 
 # One row per answer from this width up; two rows below it (design doc,
 # issue #1299 Decision 3).
@@ -94,7 +94,7 @@ def _days_until(closes_at: str) -> int:
 
 def _closing_text(db: Database, closes_at: str) -> str:
     days = _days_until(closes_at)
-    when = format_for_display(closes_at, db)
+    when = content_date_for_display(closes_at, db)
     if days <= 0:
         return when
     return f"{when} (in {days} day{'s' if days != 1 else ''})"
@@ -208,7 +208,7 @@ def poll_block_rows(db: Database, view: PollView, *, width: int, unicode_style: 
         ))
         return rows
     if view.closed:
-        status = f"Closed {format_for_display(closing_moment(poll), db)}"
+        status = f"Closed {content_date_for_display(closing_moment(poll), db)}"
     else:
         status = f"Closes {_closing_text(db, poll.closes_at)}"
     rows.extend(_wrapped_note(f"{choices_phrase(poll.max_choices)}. {status}.", width, METADATA_COLOR))
@@ -227,7 +227,7 @@ def poll_block_rows(db: Database, view: PollView, *, width: int, unicode_style: 
             rows.extend(_wrapped_note(f"Your vote: {picked}.", width, LABEL_COLOR))
         if poll.results == RESULTS_AFTER_CLOSE:
             rows.extend(_wrapped_note(
-                f"Results show when the poll closes, {format_for_display(poll.closes_at, db)}.", width,
+                f"Results show when the poll closes, {content_date_for_display(poll.closes_at, db)}.", width,
             ))
         else:
             rows.extend(_wrapped_note("Results show once you vote.", width))
@@ -382,13 +382,17 @@ async def edit_poll_draft(
         FieldSpec(
             "closes_at", "Closes", lambda d: _closing_text(db, d["closes_at"]), _closes_prompt, step=_closes_step,
             brief="When voting ends", section="Settings", locked=closing_locked,
-            help=f"Voting ends this many days from now, {DEFAULT_POLL_DAYS} by default.",
+            help=(
+                f"Voting ends this many days from now, 1 to {MAX_POLL_DAYS}, {DEFAULT_POLL_DAYS} by default. "
+                "You or a moderator can close it sooner from the post."
+            ),
         ),
         FieldSpec(
             "results", "Results show", lambda d: _RESULTS_LABELS[d["results"]], _results_prompt, step=_results_step,
             brief="After voting, or only after it closes", section="Settings", locked=answers_locked,
             help="After voting: a caller sees the results once they have voted, or at once if they cannot "
-                 "vote. Only after the poll closes: nobody sees them before then.",
+                 "vote. Only after the poll closes: nobody sees them before then. Results are totals; "
+                 "nobody sees who voted for what.",
         ),
     ])
 
@@ -467,6 +471,10 @@ async def vote_on_poll(
             f"pick{index}", f"Answer {index + 1}",
             lambda d, index=index, option=option: f"{mark if d[f'pick{index}'] else blank} {option}",
             _toggle(index),
+            help=(
+                "Enter picks this answer and clears the other." if single
+                else "Enter ticks this answer, or unticks it."
+            ) + " Nothing is stored until [V]ote.",
         )
         for index, option in enumerate(poll.options)
     ]

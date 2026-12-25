@@ -53,6 +53,13 @@ A node has one registration mode:
 - `closed`: the public registration option is absent and accounts are
   SysOp-created.
 
+A password someone chooses for themselves has at least eight characters: at
+signup, under **Profile ▸ Password**, and for the first SysOp, who has nobody
+to answer to but guards the node (issue #1640). Shorter ones from before keep
+working. Signup reports a short password before asking for it a second time,
+and a password slip asks only for the password again, with the user name kept.
+A SysOp who sets someone else's password is not held to the length.
+
 A pending account that presents the right password is told it is waiting
 for approval and the connection ends (issue #835). Any other failure stays the
 generic "Login failed": the distinction is made only after the credential
@@ -113,6 +120,11 @@ leave the node with zero **usable SysOps**. A usable SysOp:
 The invariant is enforced transactionally against fresh database state, not
 against a stale object supplied by a caller.
 
+An account that is disabled, blocked or deleted during a call is told so in
+one line, and the call ends (issue #1641). A client that has stopped reading
+delays that by a second at most. The sign-in prompt says nothing new: a
+disabled or deleted account gets "Login failed" there, because anyone can ask.
+
 A change to an account's level, its verify-identity permission or its staff
 permissions (§5.6) applies to that account's live sessions without a
 re-login (issue #659), whichever process made it. Each session's account watcher re-reads the account every
@@ -127,7 +139,9 @@ doing, a running door included. An editor keeps its text as a recoverable
 draft. The SysOp console also re-checks its operator at its own menu, which
 is what stops a demoted operator in the standalone CLI. Moderator grants
 (§5.2) need no watcher: they are read from the database at each check, so a
-grant or a revocation governs the holder's next action in every session.
+grant or a revocation governs the holder's next action in every session. One
+whose revocation shuts its holder out of the place they are in puts them out
+of it at once (§5.1).
 
 **Automatic promotion** (issue #992). A SysOp can set promotion rules
 (`Users ▸ Promotion rules`). Each rule raises an account from one level to a
@@ -580,7 +594,9 @@ Three consequences follow, and are intended rather than gaps:
   the call's directory: Voidrunner starts from a copy of the node's Hall of
   Fame records and War Dialer from a copy of the world (SQLite's backup API),
   so the guest sees the real standings and rivals, and nothing it does
-  reaches them. The door's outbound hook answers it as a rehearsal. The
+  reaches them. Lunar Lander (issue #1542) is handled as War Dialer is:
+  `DOOR_LL_DATA_DIR` names a directory in the call holding a backup-API
+  copy of the node's `pilots.db`. The door's outbound hook answers it as a rehearsal. The
   call's save stays for the rest of the call, so a guest can leave a game and
   come back. A SysOp's own doors keep receiving the guest account: what an
   external game stores is its own, a fresh identity every call would fill a

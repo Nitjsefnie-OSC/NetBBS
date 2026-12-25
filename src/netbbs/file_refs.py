@@ -56,6 +56,7 @@ from netbbs.communities import (
 from netbbs.config import get_node_display_name
 from netbbs.rendering.sanitize import sanitize_text
 from netbbs.storage.database import Database
+from netbbs.timeutil import parse_utc_iso
 
 if TYPE_CHECKING:
     from netbbs.files.areas import FileArea
@@ -74,6 +75,10 @@ ATTACHABLE_LIST_LIMIT = 500
 AVAILABLE = "available"
 GONE = "gone"
 NO_ACCESS = "no_access"
+
+#: What a reader who may not read a file's area is shown for it. Neither the
+#: file's name nor the area's: the area is closed to them.
+NO_ACCESS_TEXT = "A file in a file area you can't open"
 
 
 @dataclass(frozen=True)
@@ -124,13 +129,17 @@ def _visible_area(db: Database, area_local_id: int) -> FileArea | None:
     return _row_to_file_area(row)
 
 
-def _past_its_age(entry: FileEntry, area: FileArea) -> bool:
+def past_its_age(entry: FileEntry, area: FileArea) -> bool:
     """Whether `entry` is past its area's maximum age: expired, though the
     area's lazy sweep may not have marked it yet. Worked out rather than
     swept, so that checking a reference never writes."""
     if area.max_file_age_days is None or entry.exempt_from_expiry:
         return False
-    return entry.created_at < _cutoff_iso(area.max_file_age_days)
+    try:
+        created = parse_utc_iso(entry.created_at)
+    except ValueError:
+        return False  # as the sweep has it (issue #1631)
+    return created < parse_utc_iso(_cutoff_iso(area.max_file_age_days))
 
 
 def may_read_area(db: Database, user: User, area: FileArea) -> bool:
@@ -149,13 +158,13 @@ def open_ref(db: Database, user: User, ref: FileRef) -> OpenedRef:
     row = db.connection.execute("SELECT * FROM files WHERE file_id = ?", (ref.file_id,)).fetchone()
     if row is None:
         return OpenedRef(ref, GONE)
-    entry = _row_to_file_entry(row)
+    entry = _row_to_file_entry(db, row)
     area = _visible_area(db, entry.area_id)
     if area is None:
         return OpenedRef(ref, GONE)
     if not may_read_area(db, user, area):
         return OpenedRef(ref, NO_ACCESS)
-    if entry.status != "approved" or _past_its_age(entry, area) or not Path(entry.storage_path).exists():
+    if entry.status != "approved" or past_its_age(entry, area) or not Path(entry.storage_path).exists():
         return OpenedRef(ref, GONE)
     return OpenedRef(ref, AVAILABLE, entry=entry, area=area)
 
@@ -177,8 +186,8 @@ def attachable_files(db: Database, user: User, area: FileArea) -> list[FileEntry
         "SELECT * FROM files WHERE area_id = ? AND status = 'approved' ORDER BY created_at DESC, file_id DESC LIMIT ?",
         (area.id, ATTACHABLE_LIST_LIMIT),
     ).fetchall()
-    entries = [_row_to_file_entry(row) for row in rows]
-    return [entry for entry in entries if not _past_its_age(entry, area)]
+    entries = [_row_to_file_entry(db, row) for row in rows]
+    return [entry for entry in entries if not past_its_age(entry, area)]
 
 
 def sender_ref_problem(
@@ -227,6 +236,25 @@ def link_text_line(ref: FileRef, node_name: str) -> str:
         File: report.zip (12.3 KiB) in file area "Uploads" on Farpoint
     """
     return f'File: {ref.filename} ({file_size_text(ref.size_bytes)}) in file area "{ref.area_name}" on {node_name}'
+
+
+def body_with_opened_refs(db: Database, user: User, body: str, refs: list[FileRef]) -> str:
+    """`body` as `user` takes it away in an offline packet (issue #1623): a
+    line per file at its end, as their screen names it now -- where it is, that
+    it is gone, or only that there is one they can't open."""
+    if not refs:
+        return body
+    node_name = get_node_display_name(db)
+    lines = []
+    for ref in refs:
+        state = open_ref(db, user, ref).state
+        if state == AVAILABLE:
+            lines.append(link_text_line(ref, node_name))
+        elif state == GONE:
+            lines.append(f"File: {ref.filename} -- no longer available")
+        else:
+            lines.append(NO_ACCESS_TEXT)
+    return body.rstrip("\n") + "\n\n" + "\n".join(lines)
 
 
 def body_with_link_text(db: Database, body: str, refs: list[FileRef]) -> str:

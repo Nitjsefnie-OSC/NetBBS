@@ -273,7 +273,7 @@ _DOOR_ANSI = re.compile(rb"\x1b\[[0-9;]*[a-zA-Z]")
     # round, then eight answers and one key to dismiss the score.
     ("retro_trivia.py", "2" + "A" * 9, b"Final score:"),
     ("voidrunner.py", "\rYQ", b"Docking clamps engaged"),
-    ("war_dialer.py", " Q", b"W A R"),
+    ("war_dialer.py", " Q", b"Ten exchanges. One scene."),
 ])
 def test_web_bundled_trivia_round_restores_menu_on_same_websocket(db, lane, player, tmp_path, monkeypatch, game, keys, expected):
     import aiohttp
@@ -382,8 +382,8 @@ def test_the_real_demo_door_plays_a_full_round_through_run_door(db, lane, player
     assert "R E T R O" in output  # the title screen's letter-spaced wordmark
     assert "Welcome, " in output
     assert "keeper" in output  # the real caller handle, from the drop-file
-    assert "Question 1/8" in output
-    assert "Question 8/8" in output
+    assert "QUESTION 1 OF 8" in output
+    assert "QUESTION 8 OF 8" in output
     assert "Final score:" in output
     # Every row fits the negotiated terminal. This held before issue #514 too --
     # `out_line` passes each row through `_wrap_output`, which re-wraps an
@@ -441,11 +441,18 @@ def test_the_real_space_trading_door_plays_a_full_opening_loop_through_run_door(
     assert "keeper" in output  # the real caller handle, from the drop-file
     assert "Bought 3x Food" in output
     assert "Docking clamps engaged" in output
-    overflows = [
-        strip_ansi(line)
-        for line in output.splitlines()
-        if display_width(strip_ansi(line)) > 40
-    ]
+    # The canopy pages place their rows and panels with cursor moves, so a
+    # run of text ends at the column it starts from plus its width.
+    overflows = []
+    column = 1
+    for piece in re.split(r"(\x1b\[[\d;]*H|[\r\n])", output):
+        move = re.fullmatch(r"\x1b\[\d*(?:;(\d*))?H", piece)
+        if move:
+            column = int(move.group(1) or 1)
+        elif piece in ("\r", "\n"):
+            column = 1
+        elif column - 1 + display_width(strip_ansi(piece)) > 40:
+            overflows.append(strip_ansi(piece))
     assert not overflows
     assert save_path.exists()  # the door manages its own save, unmediated by NetBBS
     assert not (door_home / ".netbbs" / "voidrunner_saves").exists()
@@ -513,7 +520,7 @@ def test_war_dialer_timeout_does_not_leave_bracketed_paste_enabled(db, lane, pla
         session = FakeSession()
         result = asyncio.run(_run(session, lane, door, player, wall_time_limit_seconds=limit))
         assert result.reason == "timed_out"
-        if b"W A R" in session.written:
+        if b"Ten exchanges. One scene." in session.written:
             break
     else:
         pytest.fail(f"War Dialer never drew its title within {limit} s: {bytes(session.written)!r}")
@@ -617,12 +624,16 @@ def test_real_war_dialer_launches_keep_two_node_worlds_separate(tmp_path, monkey
                         if task.done():
                             pytest.fail(f"Door exited early: {task.result()}")
                         await asyncio.sleep(0.01)
+                # Generous: the door is a fresh interpreter that builds its
+                # world first, which a loaded suite stretches past any tight
+                # bound (issue #1454). Each wait ends when its screen shows.
+                bound = 30
                 try:
-                    await asyncio.wait_for(wait_for(b"Press any key to continue..."), 8)
+                    await asyncio.wait_for(wait_for(b"Press any key to continue..."), bound)
                     session.type_in(" ")
-                    await asyncio.wait_for(wait_for_text(b"dial "), 8)
+                    await asyncio.wait_for(wait_for_text(b"dial "), bound)
                     session.type_in("q")
-                    assert (await asyncio.wait_for(task, 8)).exit_code == 0
+                    assert (await asyncio.wait_for(task, bound)).exit_code == 0
                 finally:
                     if not task.done():
                         task.cancel()
@@ -808,3 +819,56 @@ def test_a_door_stop_ends_although_a_descendant_holds_its_output_open(db, lane, 
         assert run_bounded(scenario(), timeout=30).reason == "timed_out"
     finally:
         end_child()
+
+
+# -- the door list's Enter, after a slow launch (issue #1546) ------------------
+
+
+class _GuardClock:
+    """The input guards' clock alone; asyncio and the runtime keep theirs."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self) -> float:
+        return self.now
+
+
+@pytest.mark.parametrize("armed", [True, False])
+def test_the_enter_after_a_door_choice_is_dropped_after_a_slow_launch(
+        db, lane, player, tmp_path, monkeypatch, armed):
+    """The guard counts from the door's first read: a launch longer than its
+    window (a service to start, a handshake) must not let the Enter through.
+    A launch no picker armed a guard for gains none."""
+    from netbbs.doors import runtime
+    from netbbs.net import char_input
+
+    clock = _GuardClock()
+    monkeypatch.setattr(char_input, "time", clock)
+    real_preflight = runtime.preflight
+
+    def slow_preflight(*args, **kwargs):
+        clock.now += 5 * char_input.ENTER_GUARD_SECONDS
+        return real_preflight(*args, **kwargs)
+
+    monkeypatch.setattr(runtime, "preflight", slow_preflight)
+    script = _write_script(
+        tmp_path, "first_line.py",
+        """
+        import sys
+        line = sys.stdin.buffer.readline()
+        sys.stdout.write("FIRST " + repr(line) + "\\n")
+        sys.stdout.flush()
+        """,
+    )
+    door = create_door(db, "First", sys.executable, args=(str(script),), creator=player)
+    session = FakeSession()
+    if armed:
+        char_input.arm_enter_guard(session)  # as the door list's "08" does
+    session.type_in("\r\ngo\n")
+
+    result = asyncio.run(_run(session, lane, door, player))
+
+    assert result.reason == "exited", result
+    expected = "FIRST b'go\\n'" if armed else "FIRST b'\\r\\n'"
+    assert expected in bytes(session.written).decode()

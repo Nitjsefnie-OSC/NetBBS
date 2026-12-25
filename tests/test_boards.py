@@ -241,6 +241,7 @@ def test_list_boards_activity_reflects_a_fresh_edit_of_an_old_post(db, alice):
     old_post = create_post(db, board, alice, "Subject", "v1")
     db.connection.execute("UPDATE posts SET created_at = ? WHERE id = ?", ("2020-01-01T00:00:00.000000Z", old_post.id))
     db.connection.execute("UPDATE boards SET created_at = ? WHERE name = ?", ("2020-01-01T00:00:00.000000Z", "general"))
+    db.connection.commit()
     other_post = create_post(db, other, alice, "Other", "body")  # newer than the (backdated) edit target
     db.connection.commit()
 
@@ -450,7 +451,7 @@ def test_reply_references_parent(db, alice):
 
 def test_reply_to_nonexistent_parent_fails(db, alice):
     board = create_board(db, "general", creator=alice)
-    with pytest.raises(PostError):
+    with pytest.raises(PostError, match="not found on this board"):
         create_post(db, board, alice, "Re: Hello", "A reply", parent_post_id="nonexistent")
 
 
@@ -458,7 +459,7 @@ def test_reply_to_parent_on_different_board_fails(db, alice):
     board_a = create_board(db, "board-a", creator=alice)
     board_b = create_board(db, "board-b", creator=alice)
     parent = create_post(db, board_a, alice, "Hello", "Body")
-    with pytest.raises(PostError):
+    with pytest.raises(PostError, match="not found on this board"):
         create_post(db, board_b, alice, "Re: Hello", "A reply", parent_post_id=parent.post_id)
 
 

@@ -63,6 +63,7 @@ from netbbs.boards.boards import Board
 from netbbs.boards.posts import (
     Post,
     count_visible_roots,
+    current_version,
     iter_visible_roots,
     sweep_expired_posts,
     visible_crosspost_copies,
@@ -72,6 +73,7 @@ from netbbs.chat.scrollback import ChannelMessage
 from netbbs.files.areas import FileArea
 from netbbs.files.entries import FileEntry
 from netbbs.link.enforcement import envelope_content_visible
+from netbbs.row_identity import still_exists
 from netbbs.storage.database import Database
 from netbbs.timeutil import utc_now_iso
 
@@ -214,11 +216,7 @@ def _board_exists(db: Database, board: Board) -> bool:
     -- a SysOp deletes it mid-visit -- and a read-state write must then do
     nothing rather than recreate rows for a board that is gone (Codex
     review on #723)."""
-    # By its content id too: `boards.id` can be reused once the newest
-    # board is deleted, and a replacement must not take this one's reads.
-    return db.connection.execute(
-        "SELECT 1 FROM boards WHERE id = ? AND board_id = ?", (board.id, board.board_id)
-    ).fetchone() is not None
+    return still_exists(db, "board", board)
 
 
 def _newest_visible(db: Database, board: Board, *, by_feed: bool) -> tuple[int, str, str] | None:
@@ -382,6 +380,28 @@ def unread_post_ids(db: Database, user: User, board: Board, posts: list[Post]) -
     return set(above) - _opened_ids(db, user, board.id)
 
 
+def unread_root_posts(db: Database, user: User, board: Board) -> list[tuple[int, str]] | None:
+    """`user`'s unread roots on `board` as `(row id, post_id)`, oldest
+    arrival first -- what `unread_post_count` counts, listed -- or `None`
+    for a board never visited, on which nothing is new yet. For a QWK
+    packet (issue #1389), which carries the posts themselves."""
+    cursor = _get_cursor(db, user, _BOARD, board.id)
+    if cursor is None:
+        return None
+    sweep_expired_posts(db, board)
+    return [
+        (row_id, post_id)
+        for row_id, _created_at, post_id in iter_visible_roots(
+            db, board.id, after_id=cursor.arrival_id or 0,
+            extra_sql=(
+                "AND root.id NOT IN (SELECT post_row_id FROM user_board_opened_posts "
+                "WHERE user_id = ? AND board_id = ?)"
+            ),
+            extra_params=(user.id, board.id),
+        )
+    ]
+
+
 def board_read_cursor(db: Database, user: User, board: Board) -> tuple[str, str] | None:
     """Where a jump to `user`'s first unread post on `board` should anchor,
     as a `(created_at, post_id)` for `list_posts_page`'s `after=`, or
@@ -476,7 +496,10 @@ def unread_replies_to(db: Database, user: User) -> list[Post]:
     reuses the existing `parent_post_id`/`author_user_id` columns
     directly; no new schema. A board `user` has never visited is
     included in full (no baseline cursor means everything on it,
-    including any reply, is still unread)."""
+    including any reply, is still unread).
+
+    Each is its current revision, as its board shows it; one a moderator or
+    its author has removed is left out (issue #1623)."""
     rows = db.connection.execute(
         """
         SELECT root.*, e.envelope_json AS link_envelope_json FROM posts root
@@ -496,7 +519,7 @@ def unread_replies_to(db: Database, user: User) -> list[Post]:
     # Trust-hidden replies are skipped, deciding once per author (issue #677).
     author_cache: dict = {}
     replies = [
-        _root_row_to_post(row) for row in rows
+        row for row in rows
         if row["link_envelope_json"] is None
         or envelope_content_visible(db, row["link_envelope_json"], author_cache=author_cache)
     ]
@@ -508,41 +531,17 @@ def unread_replies_to(db: Database, user: User) -> list[Post]:
     opened: dict[int, set[int]] = {}
     unread = []
     for reply in replies:
-        if reply.board_id not in floors:
-            cursor = _get_cursor(db, user, _BOARD, reply.board_id)
-            floors[reply.board_id] = None if cursor is None else (cursor.arrival_id or 0)
-            opened[reply.board_id] = set() if cursor is None else _opened_ids(db, user, reply.board_id)
-        floor = floors[reply.board_id]
-        if floor is None or (reply.id > floor and reply.id not in opened[reply.board_id]):
-            unread.append(reply)
+        board_id = reply["board_id"]
+        if board_id not in floors:
+            cursor = _get_cursor(db, user, _BOARD, board_id)
+            floors[board_id] = None if cursor is None else (cursor.arrival_id or 0)
+            opened[board_id] = set() if cursor is None else _opened_ids(db, user, board_id)
+        floor = floors[board_id]
+        if floor is None or (reply["id"] > floor and reply["id"] not in opened[board_id]):
+            post = current_version(db, reply)
+            if post.tombstoned_at is None:
+                unread.append(post)
     return unread
-
-
-def _root_row_to_post(row) -> Post:
-    """A root post's raw row as a `Post` -- deliberately not resolved
-    to its latest approved edit (`netbbs.boards.posts._resolve_current_
-    version`, module-private, not reused here): `unread_replies_to`
-    only needs identity/position (`post_id`/`board_id`/`created_at`) to
-    decide unread-ness and let a caller jump to it via `get_post`; it
-    isn't rendering full post content inline."""
-    return Post(
-        id=row["id"],
-        post_id=row["post_id"],
-        board_id=row["board_id"],
-        parent_post_id=row["parent_post_id"],
-        author_user_id=row["author_user_id"],
-        author_label=row["author_label"],
-        author_fingerprint=row["author_fingerprint"],
-        subject=row["subject"],
-        body=row["body"],
-        created_at=row["created_at"],
-        status=row["status"],
-        pinned=bool(row["pinned"]),
-        exempt_from_expiry=bool(row["exempt_from_expiry"]),
-        root_post_id=row["root_post_id"],
-        edit_of_post_id=row["edit_of_post_id"],
-        tombstoned_at=row["tombstoned_at"],
-    )
 
 
 def record_file_area_seen(db: Database, user: User, area: FileArea, entry: FileEntry) -> None:

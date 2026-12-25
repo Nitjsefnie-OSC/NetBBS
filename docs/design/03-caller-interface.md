@@ -130,6 +130,36 @@ SSH PTY request) and the character set chosen, so a SysOp can read what a
 client calls itself. Reported names are kept to printable ASCII and 40
 characters before they are stored or logged.
 
+**Quarter blocks (issue #1560).** A UTF-8 terminal can still lack the quarter
+blocks, U+2596–U+259F. PuTTY's default Windows fonts (Courier New, Consolas)
+have the half blocks but not these, PuTTY does not draw them itself, and it
+calls itself `xterm`, so no terminal type gives this away. A session therefore
+carries a second, independent flag: whether it is sent quarter blocks. When it
+is not, `Session.write` and a UTF-8 door's stream (`DoorTerminal`) replace each
+quarter block with the half or full block CP437 gets for it (§3.2 above). That
+substitute has the same width, so no layout moves.
+
+- The caller's preference is Auto (the default), On or Off; On and Off always
+  win.
+- Auto is on, except for a terminal whose answerback says PuTTY. NetBBS sends
+  ENQ (0x05), and PuTTY answers `PuTTY` unless its user changed that. Only a
+  known answerback is taken out of the input; anything else that arrives meanwhile
+  may be the caller typing and is kept for the first screen.
+- Telnet sends ENQ right after the TTYPE request. The client answers it a round
+  trip before its terminal type, so the TTYPE wait collects the answerback with
+  the early input and adds no wait of its own. A read that ends partway into
+  a known answerback reads on for at most 250 ms.
+- SSH has no exchange to time the answer by, so ENQ is followed by a cursor
+  position request (`ESC[6n`). A terminal answers both in order, and the
+  position report ends the wait after one round trip. A terminal that answers
+  neither holds the first screen up for at most 0.5 s. Only a UTF-8 SSH session
+  is asked.
+- The browser terminal is never asked. Its font is the page's, which has the
+  blocks.
+
+A door is told the result as `quadrants` in `door_info.json`: true only for a
+UTF-8 terminal that is sent quarter blocks.
+
 **Keys from classic terminals (issue #964).** SyncTERM sends BBS-convention
 sequences for some editing keys (CTerm manual, "Sequences sent by SyncTERM"):
 `ESC[K` for End, `ESC[V` and `ESC[U` for Page Up and Page Down, `ESC[@` for
@@ -584,6 +614,13 @@ editor) instead keep it, and return without committing. Both editors keep a
 draft as it is typed -- the fullscreen editor by its autosave, the line
 editor on every change -- so a dropped connection keeps the text too.
 
+A finished text is still a draft on the review screen (issue #1624): it is
+deleted when the post is stored, when the letter is sent, or when the caller
+discards it, and not when the editor hands it over. What review changes --
+subject, body, recipient -- is kept with it, and a refused post or send leaves
+it in place. A line dropped on review, or a caller sent away from the board,
+loses nothing.
+
 Every draft slot belongs to one composition, and a draft is only ever
 offered for the composition it belongs to (issue #814): a board's new post
 (one per caller and board), a reply to one post, an edit of one post, a
@@ -598,7 +635,7 @@ lost its quote to it, and "Keep draft & exit" answered "Message cancelled."
 
 A letter's To and Subject are kept beside its text in a `.fields` file (JSON:
 `to`, `reply_address`, `subject`), written before the editor opens and again
-before review's `[E]dit body` reopens it, so the letter resumes addressed as it was
+whenever review changes one, so the letter resumes addressed as it was
 left -- a Link reply to its stored `user@<fingerprint>`. The mail screen shows a
 kept new letter ("You have an unfinished letter to bob: Lunch?") and a
 `[D]raft` entry (resume, delete, or leave it); `[C]ompose` while one exists,
@@ -607,14 +644,16 @@ asking anything, `[D]iscard` there deleting the draft and starting afresh.
 A resumed letter opens on the compose screen with To and Subject shown and
 the editor on its text. A body-only `mail_<id>.draft` from before #814 becomes
 the caller's new letter and asks for To and Subject when resumed. A board
-post's draft keeps only its text; its subject is asked again.
+post's draft keeps its subject the same way, and its subject prompt opens on
+it when resumed. Attached files, a poll's answers and the choice of further
+boards are not kept.
 
 A board with a saved new-post draft for the caller shows a notice and a
 `[D]raft` entry on its own menu (resume, discard, or leave it) instead of
 interrupting entry with a question; `[P]ost` while such a draft exists goes
 through the same resume/discard choice. Re-opening a specific post for edit,
 or replying to the same post again, offers to resume its own saved draft
-through the editor's recovery prompt. Callers that never opt into a draft
+before the subject prompt, since the subject is part of it. Callers that never opt into a draft
 target keep the discard-only behavior -- `/exit`/`/quit` are not recognized
 there at all. The fullscreen editor's Ctrl+G help says where a kept draft is
 offered again.
@@ -676,6 +715,12 @@ Backspace on every screen, never help (issue #1119): help there is F1
 answers, and on-screen hints name the key that works
 (`char_input.help_key_label`). Authoring help text per field is
 incremental, not required for every field up front.
+
+A help screen should fit one 80x24 screen. Help taller than the terminal is
+shown a page at a time, numbered in its title: any key turns the page, and
+Esc or B closes it early (issue #1514). With no field highlighted, a draft
+editor's Ctrl-H lists every field's help, then the screen's own action keys
+and what each does.
 
 Ctrl-C (confirmed with Thiesi, dogfood question) is an *incremental*, not a
 universal, cancel key: `char_input.read_key()` returns it as a distinct
@@ -830,8 +875,8 @@ not a way to show a fact.
 
 No console screen is taller than an 80x24 terminal, the landing page included:
 it draws its full health panel over a described menu where that fits, and
-otherwise the same facts one group to a row over an undescribed menu, saying
-that descriptions were hidden. `scripts/sysop_gallery.py` renders every console
+otherwise the same facts one group to a row over the roomiest form of the menu
+that fits under them (below). `scripts/sysop_gallery.py` renders every console
 screen and flags any that is too tall, and `tests/
 test_sysop_console_presentation.py` holds the same list of screens to the
 terminal's size. A panel that does not fit is
@@ -869,21 +914,38 @@ packed bar.
 
 **Known limit below 72 columns (issue #662, decided).** Below 72 columns
 `menu_grid` gives each entry two rows and paired fields go one to a row, and
-the packed-bar fallback is not paging. Five screens are still taller than 24
-rows there, measured with the gallery: the landing dashboard (34 rows at 71
-columns, 35 at 64, 40 at 40), a board's detail (28, 28, 34), and a user's, a
-file area's and a channel's detail (25 at 64-71, 27-28 at 40). With redraw in
-place on, their tops scroll away. This is accepted: a SysOp running the
-console below 72 columns is rare, and fitting these screens would mean paging
-the detail screens (losing their described menus and moving the user detail's
-field cursor across pages) and a third, narrower dashboard layout. Paged
-screens are not affected. Revisit if a SysOp actually works that narrow.
+the packed-bar fallback is not paging. Some detail screens are still taller
+than 24 rows there, nearly all of them only at 40 columns: a user's, a board's,
+a file area's, a door's and a Community's, the self-update screen and two
+editors. With redraw in place on, their tops scroll away. This is accepted: a
+SysOp running the console below 72 columns is rare, and fitting these screens
+would mean paging them (losing their described menus and moving the user
+detail's field cursor across pages). The landing dashboard fits there since
+issue #1639, except at 40 columns when its panel also has notices or Link
+attention counts to show. Paged screens are not affected. Revisit if a SysOp
+actually works that narrow.
 
 A menu too short for a description under each entry puts each one on its
 entry's own line, cut to fit, before it hides them (issue #840): at 80x24 the
 first field test's SysOp read "Descriptions hidden" on the console landing,
 exactly where one-word entries such as Content and Operations needed them.
 Only when even one line per entry does not fit are they hidden, with the note.
+
+The main menu and the console landing choose their menu from the finished
+screen, not from the terminal's height (issue #1639): heading, art, panel,
+notices and prompt are measured as wrapped at the caller's width, and the menu
+takes the first form that fits in the rows left (`netbbs.rendering.layout.
+fit_menu`). The forms are the menu as asked for, one-line descriptions, no
+descriptions, no blank rows, the entries side by side in aligned columns, those
+without their section headings, and the packed rows. The caller's description
+setting is the most a menu shows, no form leaves an entry out, and entries on
+one row keep two spaces between them, so a browser click still finds its entry.
+The note that descriptions are hidden may cost the menu its blank rows or its
+one entry per row, but never its section headings: where it does not fit with
+those, it is left out. Under a masthead too tall for any form, the
+menu is fitted as if the masthead were not there: the art's top scrolls away,
+the heading and the entries stay. A terminal whose height is unknown gets the
+menu as asked for.
 
 Every new account starts with redraw-in-place on, however it was made:
 signed up, created in the console, or the first SysOp created at install
@@ -909,6 +971,47 @@ something -- a banner preview, a door's service log -- not for reading a
 result. A flow shared with first-run onboarding (managed-DNS register, release,
 rename, cancel) writes its own outcome; the console runs it behind a stand-in
 session that holds what it wrote after its last question and announces that.
+
+**Presets are per area, and they are templates (issue #1395).** A preset sets
+several related values on one area's settings at once. It is offered as a key
+on the screen that owns those values. There are three:
+
+- **Model conversation budgets:** Frugal, Normal or Generous.
+- **Link capacity**, under Operating limits: Small, Default or Hub.
+- **Levels ladder**, under Users ▸ Levels.
+
+There is no node-wide "kind of node" preset, and onboarding does not offer
+presets.
+
+A preset works in four steps:
+
+1. **Choose.** The key opens a short pick of the tiers.
+2. **Preview.** A detail panel lists every value the tier would change, as
+   `before → after`. It also lists every value the preset cannot change and
+   why, such as "set in config". Below that come the tier's warnings and when
+   the change takes effect.
+3. **Confirm.** Nothing is written until the SysOp confirms.
+4. **Apply.** Every value and one audit entry listing each
+   `key=before→after` are written in one transaction.
+
+A preset leaves nothing behind but that audit entry. The node keeps no state
+about which preset was applied, and there is no "drifted from preset" state. Every value stays editable on its
+own screen.
+
+A preset never sets the following:
+
+- secrets
+- hosts, addresses, ports, paths or certificates
+- identity material, or trust configuration tied to fingerprints
+- the node name or timezone
+- per-user preferences
+- the SysOp's own text
+
+A preset never switches on anything that sends data off the node. Turning
+such a thing on stays behind its own confirmation.
+
+The tiers' values and the rejected node-wide presets are in the
+[decision](decisions/1395-sysop-configuration-presets.md).
 
 ### 3.5 Interaction model for screens (issue #282)
 
@@ -1067,6 +1170,18 @@ unchanged: an account's keys are separate, individually confirmed operations
 rather than fields of one form, and the settings screens already open straight
 into their editors.
 
+The main menu's Verify screen is one of these screens too (design doc §18).
+Its header is what the caller says about themselves and who verified what;
+its two fields are the verified birthdate, shown with the age it gives, and
+the verified real name, each opened on the value on record; its action is
+`[R]evoke`. A verification is a statement made on the verifier's
+authority, so `[S]ave` asks once more, as the last keystroke before it: it
+says what it records, what it replaces, and whose Link sharing of the old
+value that switches off. Saying no keeps the draft. Both values land together
+with their history entries, or neither does, and only if what is stored is
+still what the screen showed. Emptying a verified value does not withdraw
+it: that is `[R]evoke`, a destructive action with its own question.
+
 A pause that waits for a key before going on reads `[Enter] Continue` (issue
 #1083), or `[Enter] Back`, `[Enter] Stop` where that says more. Written
 text gets it from `netbbs.rendering.continue_prompt`; the live screens that
@@ -1118,6 +1233,16 @@ happened. Every list numbers its rows this way, `01` to `99`: the picker, a
 board's posts, the mailbox and a file area (issue #1158,
 `netbbs.net.row_numbers`). The three that draw their own screen used to take
 one digit, `1`-`9`, so a row past the ninth had no number to type.
+
+A two-digit choice acts on its second digit, but callers end it with Enter
+out of habit, and that Enter belongs to the choice (issue #1546). After a
+picker choice, the next input is dropped once if it is a line ending (CR, LF,
+CR LF or CR NUL) arriving within a second (`char_input.arm_enter_guard`).
+Any other key, or a longer pause, is read unchanged. This covers whatever comes
+next, a door included: `08`, Enter, `2` starts the door with `2` waiting and
+nothing before it. After a choice that already ended with Enter (one digit
+and Enter, a highlighted row), only the rest of that Enter is dropped, never
+a second one.
 
 A whole word typed at a one-key prompt ("Communities", "no") acts on
 its first letter only: after a main-menu key or a yes/no answer, letters that
@@ -1292,7 +1417,7 @@ this from `edit_resource_draft`; a screen with a cursor of its own says where
 it drew the value (`netbbs.net.resource_editor.editing_in_place`): the
 account detail for Level, Display name and Birthdate, and the review after
 writing a post or mail for To and Subject. Fields that open a picker or a
-list of their own (a trust anchor's node, the MRC room blocklist) are not
+list of their own (a trusted reporter's node, the MRC room blocklist) are not
 typed fields, a multi-line text opens its editor, and the level ladder's
 `[N]ame` and `[G]o to level` act on a list row and keep their prompt. A
 screen that scrolls, one taller than the terminal, or redraw-in-place off

@@ -35,7 +35,8 @@ Usernames use:
 - the letters A-Z without accents, digits, `_`, `-` and `.`;
 - up to 32 characters.
 
-The name is checked before you choose a password.
+The name is checked before you choose a password, which needs at least eight
+characters.
 
 Some nodes require approval before you can log in. Until the SysOp approves
 your account, logging in tells you it is still waiting, and you cannot look
@@ -130,11 +131,16 @@ things in different places. A few keys mean the same on every screen:
 | **Find** (<kbd>/</kbd>) | Search your own mail and the posts, files and retained chat on this node (below) |
 | <kbd>E</kbd> **E-mail** | Read and send persistent NetBBS mail, from the level the SysOp chose; not offered to the guest account |
 | <kbd>W</kbd> **Who's online** | See callers and available ways to contact them |
+| <kbd>D</kbd> **Directory** | Look up other callers and their public profiles |
+| <kbd>H</kbd> **History** | Your own recent sessions |
 | <kbd>R</kbd> **Recent callers** | Who called lately, and the newest lines on the oneliner wall (below) |
 | <kbd>P</kbd> **Profile** | Change your public profile and personal preferences |
 | **Approvals** (<kbd>A</kbd>) | Posts and uploads waiting for your decision, if the SysOp made you a moderator |
 | <kbd>S</kbd> **Staff** | Your staff console, if the SysOp gave you staff permissions |
 | <kbd>O</kbd> **Operators** | Who runs this node: the SysOps, staff and moderators, when each was last on, and who is away |
+| <kbd>I</kbd> **Invitations** | Invitations to members-only chat channels waiting for your answer |
+| <kbd>V</kbd> **Verify** | Verify a caller's identity, if the SysOp gave you that permission |
+| <kbd>L</kbd> **Logoff** | End your call |
 
 Some choices appear only when they have something to show or you have
 permission to use them.
@@ -218,6 +224,7 @@ In this chapter: [Read and reply](#read-and-reply) ·
 [Polls](#polls) ·
 [Point a post at files](#point-a-post-at-files) ·
 [Post to several boards](#post-to-several-boards) ·
+[Read offline (QWK)](#read-offline-qwk) ·
 [The line editor](#the-line-editor) ·
 [The fullscreen editor](#the-fullscreen-editor) ·
 [Drafts](#drafts-come-back-where-you-started) ·
@@ -233,6 +240,13 @@ reply, or start a topic. Follow a resource to make it easier to revisit.
 
 A post keeps the lines you write: a list, a short line or your sign-off stays
 as you typed it, and only a line too wide for the reader's screen wraps.
+
+**ROT-13.** Some posts hide a spoiler or a punchline in ROT-13, which turns
+each letter 13 places along the alphabet, so `Uryyb` reads `Hello`. Press
+<kbd>D</kbd> **Decode ROT-13: off** while reading one to show it decoded,
+and <kbd>D</kbd> **Decode ROT-13: on** to show it as written again. Only
+your screen changes: the post stays as its author wrote it, and the next
+post you open shows as written. A letter has the same key.
 
 On a moderated board, your post may wait for approval before others see it.
 You are told at the main menu when it is approved or rejected; a rejection
@@ -254,6 +268,13 @@ what you post there goes out to them too.
 > [!NOTE]
 > In an echo, an edit or a deletion stays on this BBS, because other BBSes
 > keep the copy they already received.
+
+**QWK network conferences.** A board may instead carry a conference of a QWK
+network, such as DOVE-Net, which many Synchronet BBSes share. It works like
+an echo: what you post goes out to the other BBSes under your username, with
+a line naming this BBS at the end, and their posts are signed with a name and
+the ID of the BBS they were written on, as in `Digital Man (VERT)`. An edit or
+a deletion stays on this BBS.
 
 #### Polls
 
@@ -277,6 +298,8 @@ moderators can end it early with <kbd>C</kbd> **Close poll**.
   can, with <kbd>E</kbd> **Edit**.
 - Withdrawing the post, or a moderator taking it down, closes the poll and
   hides its results.
+- A board that carries an echo or a QWK network conference offers no polls:
+  the other BBSes could not show them.
 
 > [!IMPORTANT]
 > **Who can see your vote.** No screen shows who voted what -- not to the poll's
@@ -344,6 +367,58 @@ boards, and nothing is posted until you press <kbd>P</kbd> **Post**.
   `* Crossposted in FSX_BBS` naming the other echoes of that network it went
   to.
 
+#### Read offline (QWK)
+
+A **QWK packet** holds your new mail and the new posts on the boards you
+follow, to read and answer offline in a QWK reader such as MultiMail. The
+reader makes a **reply packet** of what you wrote, and uploading it posts
+your replies here.
+
+1. Press <kbd>M</kbd> **Message boards**, then <kbd>Q</kbd> **QWK offline
+   mail**.
+2. Press <kbd>D</kbd> **Download packet**. It arrives as one file named
+   after this BBS, as in `RELINK.QWK`.
+3. Open it in your reader, read, and reply.
+4. Back here, press <kbd>U</kbd> **Upload replies** and send the reply packet
+   the reader made, as in `RELINK.REP`.
+
+Both transfers go the way a file area's do: by Zmodem, or by a browser link
+when your terminal has no Zmodem (<kbd>W</kbd> **Web transfer** asks for one
+on purpose). The screen shows what is waiting and the packet's name.
+
+- **What a packet holds:** your unread letters as conference 0, then the
+  unread posts on each board you follow, oldest first. Each board keeps the
+  conference number it got in your first packet, so your reader files it in
+  the same place every time. The files a post or letter points at are named
+  under its text, with the file area they are in.
+- **Choosing boards:** <kbd>C</kbd> **Conferences** lists every board you can
+  read. Tick a board to take it into your packets, or untick one you follow
+  but would rather read online, then press <kbd>S</kbd> **Save**. What you
+  follow doesn't change. A board you have never opened starts with the posts
+  that arrive after your first packet, as a first visit would.
+- **Big backlogs:** a packet holds up to 2,000 messages unless the SysOp set
+  another number. The rest wait for your next packet, and the screen says so.
+- **Read or not:** downloading marks nothing read. The messages a packet
+  carried are marked read when your next reply packet arrives, or when you
+  press <kbd>M</kbd> **Mark read**. Download again before either, and you are
+  asked whether to include the same messages again; say yes if the packet
+  never reached your reader.
+- **Your replies:** each reply is posted as if you had written it here, under
+  your own name, with the same rules: a board you can't post on refuses it, a
+  moderated board holds it for approval, and a post on a shared or FTN board
+  goes out to the other BBSes. A reply to a letter goes back to whoever wrote
+  it; a new letter in conference 0 goes to the name in its To line. A board
+  has no private messages, so write those as letters.
+- **What became of them:** after an upload the screen says how many replies
+  went out, and <kbd>R</kbd> **Report** lists each one -- posted, waiting for
+  approval, sent, or refused and why. Uploading the same reply packet twice
+  posts it once.
+
+> [!NOTE]
+> Readers that understand QWKE, MultiMail among them, keep names and
+> subjects longer than QWK's 25 characters. Dropping a conference in such a
+> reader takes the board out of your packets here too.
+
 #### The line editor
 
 The text editor shows its commands. In the line editor:
@@ -360,7 +435,9 @@ The text editor shows its commands. In the line editor:
 | `/cancel` | Discards it |
 
 > [!TIP]
-> Both editors keep what you have typed if the connection drops.
+> Both editors keep what you have typed if the connection drops. So does the
+> review screen: your text stays a draft until you post it, send it or
+> discard it.
 
 #### The fullscreen editor
 
@@ -396,7 +473,11 @@ A draft comes back where you started it:
   with its recipient and subject, and <kbd>C</kbd> **Compose** offers it
   before starting a new one: resume it, delete it, or leave it for later.
 
-A draft is never sent or posted by itself.
+If the SysOp closes a message board to you while you are writing there, you are
+returned to the list and told why, and your text is kept as a draft in case the
+board opens to you again.
+
+A draft keeps the text, the subject and, for a letter, the recipient. It is never sent or posted by itself.
 
 #### Address a letter
 
@@ -444,6 +525,16 @@ names the network the letter goes out on.
   choose otherwise, only the SysOp can.
 - **Replies:** **Reply** to a netmail in your Inbox, or to one in Sent, writes
   netmail back.
+- **How urgently:** on the review screen, <kbd>F</kbd> **Flavour** goes round
+  **Normal** (the usual way, through the network), **Crash** (this BBS calls
+  the other BBS at once) and **Hold** (it waits for the other BBS; the SysOp
+  decides whether it may collect it). If a crash or held netmail can't be
+  delivered, the BBS sends you a letter saying so.
+- **Files:** a file you point a netmail at reaches the other BBS as its name,
+  size and file area, in text. Only the SysOp's netmail sends the file
+  itself.
+- **No such person:** netmail to a name nobody on the other BBS has may
+  come back to you, with the reason.
 
 #### Point a letter at files
 
@@ -514,6 +605,27 @@ Choose a chat channel to join the conversation. Type a line and press
 | `/nick name` | Set a chat alias; a bare `/nick` clears it |
 | `/dm user` | Invite someone online to a private direct chat; `user@TheirBBS` for someone on a linked BBS |
 | `/bell` | Show when chat rings your bell; `/bell off`, `/bell private` or `/bell mentions` sets it |
+| `/me action` | Say what you do: `/me waves` shows as `* alice waves` |
+| `/finger user` | Show someone's public profile |
+| `/whois user` | The same, with whether they are online or away and in which channels |
+| `/follow` | Follow this channel, so **New scan** lists it first; again to stop |
+| `/timestamps` | Show or hide the time before each line |
+| `/clear` | Clear your own screen |
+
+These are for whoever runs a channel. You can use one only if the SysOp gave
+you that permission; a channel may also let its members invite.
+
+| Command | Use |
+| --- | --- |
+| `/kick user reason` | Put someone out of the channel now |
+| `/mute user 1h reason` | Silence someone for a time, or until `/unmute user` |
+| `/ban user 1d reason` | Keep someone out for a time, or until `/unban user` |
+| `/topic text` | Set the channel's topic; a bare `/topic` clears it |
+| `/invite user` | Invite someone to a members-only channel |
+| `/uninvite user` | Withdraw an invitation they have not answered |
+| `/members` | List the members of a members-only channel |
+| `/grantaccess user` | Make someone a member without an invitation |
+| `/revokeaccess user` | End a membership, and put them out if they are inside |
 
 > [!TIP]
 > <kbd>PgUp</kbd> scrolls back through the conversation, a page at a time, and
@@ -697,6 +809,10 @@ earlier letters indented under it.
 A `!` before a sender's name means their node's identity has changed. The
 message explains it when you open it.
 
+While you read a letter, <kbd>D</kbd> **Decode ROT-13: off** shows a
+letter written in ROT-13 decoded, as on a board (see
+[Read and reply](#read-and-reply)). The letter itself does not change.
+
 #### Keep letters
 
 <kbd>K</kbd> **Kept: no** in the Inbox (on the list or in a letter) moves a
@@ -804,7 +920,7 @@ Delivery line when you open it:
 | **With relay** | The other node can't be reached directly, so your BBS left the letter at a relay for it to collect, and no answer has come back yet. If none comes within 14 days, it expires. |
 | **Delivered** | It is in the recipient's mailbox. |
 | **Bounced** | The other node sent it back, and the Delivery line says why, for example that there is no user by that name there, that their mailbox is full of unread mail, or that the node does not trust yours yet. |
-| **Expired** | No route to that node worked before delivery gave up, so it was not delivered. Mail left at a relay expires when no answer came back in 14 days; it may still have arrived, and if an answer turns up later, Sent shows it as delivered or bounced after all. |
+| **Expired** | No route to that node worked before delivery gave up, or this BBS's SysOp stopped trying to send it, so it was not delivered. Mail left at a relay expires when no answer came back in 14 days; it may still have arrived, and if an answer turns up later, Sent shows it as delivered or bounced after all. |
 | **Resent** | It bounced or expired, and you sent it again with **Send again**. The new copy is a letter of its own in Sent, with its own state. |
 
 #### Send a letter again
@@ -1270,6 +1386,7 @@ Availability depends on what your SysOp has registered. The bundled games:
 | **Retro Trivia** | Answer a short round of multiple-choice questions. |
 | **Voidrunner** | Build a persistent space-trading and exploration career. |
 | **War Dialer** | Develop a crew in a shared world of fictional BBS networks. |
+| **Lunar Lander** | Fly a lander down onto a lit pad, chase the best landing on each mission, earn achievements and fly the month's Programs season. Needs a terminal of at least 80 by 24. |
 
 Each game opens with a short animated title screen. Any key skips it; once it
 has finished, it stays up until you press a key. Voidrunner and War Dialer
@@ -1342,6 +1459,19 @@ SSH keys, and your password.
 If your terminal did not say which it is, NetBBS asks once after you log in
 which of two sample lines looks right.
 
+**Profile ▸ Quarter blocks** matters only with Unicode. Some games, such as
+Lunar Lander, draw pictures with quarter blocks (`▗▟▙▖`), and a font without
+them shows boxes instead. PuTTY's default fonts are like that.
+
+| Setting | Suits |
+| --- | --- |
+| **Auto** | The default. Off for PuTTY, on for every other terminal. |
+| **On** | Any font that has them, PuTTY with one such as Cascadia Code included. |
+| **Off** | A font that shows boxes. You get half blocks in their place: a coarser picture, but every font has them. |
+
+The value comes with a sample of quarter blocks. If the sample shows boxes,
+choose **Off**.
+
 **Profile ▸ Color depth** sets how many colors NetBBS sends:
 
 | Setting | Suits |
@@ -1352,6 +1482,7 @@ which of two sample lines looks right.
 | **16** | Classic terminals that show only the sixteen ANSI colors. |
 
 - If lines and arrows look wrong later, change **Character set**.
+- If a game's pictures are full of boxes, set **Quarter blocks** to Off.
 - If text blinks, shows reversed or looks garbled where colors should be,
   set **Color depth** to 16.
 - If you see only a few plain colors on a modern terminal, set **Color
@@ -1406,8 +1537,8 @@ go back to the account's own the next time anyone signs in as the guest.
 - You can edit, withdraw or describe only what you wrote during this call;
   posts other guests wrote under the account can't be changed.
 - The bundled games play normally, but your progress lasts for the call only,
-  and your scores and callsign don't reach the Hall of Fame or the War Dialer
-  world.
+  and your scores and callsign don't reach the Hall of Fame, the War Dialer
+  world or Lunar Lander's best pilots.
 
 > [!TIP]
 > Register an account of your own to keep your settings.
@@ -1423,6 +1554,13 @@ so the same line tells you why you can read a board but not post.
 A name requirement may also disclose the verified name beside contributions in
 that resource. Ask the SysOp what is required before sharing identity
 information. You cannot grant yourself access by editing your profile.
+
+What you write there keeps the name it was shown under when you wrote it: your
+display name, and your verified name if you had one then. A post, an upload or
+a chat line from before your name was verified stays without it, and one
+written after keeps it even if your display name or verified name changes
+later, or the verification is revoked. An edit keeps the post's original
+name.
 
 ### Verified age and name
 

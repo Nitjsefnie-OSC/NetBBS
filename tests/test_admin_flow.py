@@ -395,6 +395,9 @@ def test_operations_are_a_coherent_top_level_console_area(db, lane, sysop):
 def test_operations_console_wraps_actions_on_a_narrow_terminal(db, lane, sysop):
     session = FakeSession(["b"])
     session.terminal_width = 40
+    # At 24 rows the section headings give way to the screen's own (issue
+    # #1639); this is about the width.
+    session.terminal_height = 30
 
     _run(session, lane, sysop)
 
@@ -835,53 +838,41 @@ def test_sysop_menu_can_reject_remote_attestation_for_one_user(db, lane, sysop):
     assert "Remote attestation override applied and audited." in _written_text(session)
 
 
-def test_trust_anchor_editor_picks_a_stored_peer_and_remove_uses_a_picker(db, lane, sysop):
-    """Issue #282: the node is a picker over stored peers (typed input
-    still available as the first entry), and removal picks from the
-    anchors that exist instead of re-typing a reference."""
-    from netbbs.link.node_identity import bootstrap_node_identity
-    from netbbs.link.protocol import LinkNode
-    from netbbs.link.store import save_peer
-    from netbbs.link.trust import list_trust_anchors
+def test_policy_trust_no_longer_offers_anchors(db, lane, sysop):
+    """Issue #1528: trust anchors were configured and listed but never read
+    by any trust decision, so the screen and its key are gone. [A] on
+    Policy trust is now an unhandled key, and nothing writes the table."""
+    from netbbs.net.admin_trust import _TRUST_MENU
 
-    peer = LinkNode(identity=bootstrap_node_identity("anchor-peer"))
-    save_peer(db, peer.handle_hello(peer.build_hello(
-        addresses=None, outgoing_only=True, created_at="2026-09-04T09:00:00+00:00",
-        friendly_name="Anchor Peer",
-    )))
-
-    # [A]dd -> Node (01) -> the stored peer is entry 02 (01 is "type it") -> Reason (02) -> [S]ave.
-    session = FakeSession(["s", "p", "a", "a", "0", "1", "0", "2", "0", "2", "runs the seed", "s", "b", "b", "b", "b"])
+    assert all("nchors" not in entry.label for entry in _TRUST_MENU)
+    session = FakeSession(["s", "p", "a", "b", "b", "b"])
     _run(session, lane, sysop)
-    anchors = list_trust_anchors(db)
-    assert [a.fingerprint for a in anchors] == [peer.identity.fingerprint]
     text = _visible(_written_text(session))
-    assert "Anchor Peer" in text and "Trust anchor changed and audited." in text
-
-    # [R]emove -> picker (the only anchor) -> confirm.
-    session = FakeSession(["s", "p", "a", "r", "0", "1", "y", "b", "b", "b", "b"])
-    _run(session, lane, sysop)
-    assert list_trust_anchors(db) == []
-    assert "Trust anchor removed and audited." in _written_text(session)
+    assert "Trust anchors" not in text
+    assert "Anchors" not in text
+    assert db.connection.execute("SELECT COUNT(*) FROM link_trust_anchors").fetchone()[0] == 0
 
 
 def test_trust_editors_back_leaves_policy_untouched(db, lane, sysop):
-    from netbbs.link.trust import list_sole_authorities, list_trust_anchors, list_trust_domains, list_trusted_reporters
+    from netbbs.link.trust import list_sole_authorities, list_trust_domains, list_trusted_reporters
 
     session = FakeSession([
         "s", "p",
-        "d", "a", "i", "half-typed", "b", "y", "b",  # domain editor, then discard
-        "a", "a", "b", "b",  # anchor editor untouched -> silent back
+        "d", "a", "0", "1", "half-typed", "0", "2", "A Domain", "b", "y", "b",  # domain editor, then discard
         "r", "a", "b", "b",
         "e", "a", "b", "b",
         "b", "b", "b",
     ])
     _run(session, lane, sysop)
     assert list_trust_domains(db) == []
-    assert list_trust_anchors(db) == []
     assert list_trusted_reporters(db) == []
     assert list_sole_authorities(db) == []
-    assert "saved and audited" not in _written_text(session)
+    text = _visible(_written_text(session))
+    assert "saved and audited" not in text
+    # Each form was opened, and the one that was filled in asked first.
+    assert "Domain ID:    half-typed" in text and "Display name: A Domain" in text
+    assert text.count("Discard unsaved changes?") == 1
+    assert text.count("Discard the draft, nothing saved") >= 3
 
 
 def test_trust_override_rejected_save_keeps_the_draft(db, lane, sysop):
@@ -904,15 +895,16 @@ def test_trust_override_rejected_save_keeps_the_draft(db, lane, sysop):
     assert state.explanation["override_reason"] == "resource abuse reviewed"
 
 
-def test_trust_anchor_picker_selection_still_warns_about_a_reused_familiar_name(db, lane, sysop):
+def test_node_picker_selection_still_warns_about_a_reused_familiar_name(db, lane, sysop):
     """Codex review on #290: picking a stored peer from the node picker
     must go through the same changed-identity confirmation a typed
-    name does, and declining it keeps the draft without a node."""
+    name does, and declining it keeps the draft without a node. Moved
+    from the trust anchor screen to identity authorities, which share the
+    node picker, when anchors were removed (issue #1528)."""
     from netbbs.link.events import build_endpoint_descriptor
     from netbbs.link.node_identity import bootstrap_node_identity
     from netbbs.link.protocol import PeerRecord
     from netbbs.link.store import save_peer
-    from netbbs.link.trust import list_trust_anchors
 
     original = bootstrap_node_identity("original-familiar-node")
     replacement = bootstrap_node_identity("replacement-familiar-node")
@@ -940,13 +932,13 @@ def test_trust_anchor_picker_selection_still_warns_about_a_reused_familiar_name(
     save_profile(replacement, friendly_name="Familiar Node", created_at="2026-09-04T08:02:00+00:00")
 
     # [A]dd -> Node (01) -> pick the replacement (most recently contacted, entry 02) -> warning -> "n".
-    session = FakeSession(["s", "p", "a", "a", "0", "1", "0", "2", "n", "b", "b", "b", "b", "b"])
+    session = FakeSession(["s", "p", "i", "a", "0", "1", "0", "2", "n", "b", "b", "b", "b", "b"])
     _run(session, lane, sysop)
     text = _written_text(session)
     assert "different cryptographic identity" in text
     assert "No trust policy change made." in text
     assert re.search(r"Node: +\(not chosen\)", _visible(text))
-    assert list_trust_anchors(db) == []
+    assert list_attestation_authorities(db) == []
 
 
 def test_attestation_authority_update_keeps_its_existing_scope(db, lane, sysop):
@@ -978,17 +970,23 @@ def test_trust_domain_update_keeps_the_stored_weight(db, lane, sysop):
     assert [(d.domain_id, d.display_name, d.weight) for d in domains] == [("friends", "Close friends", 0.25)]
 
 
-def test_trust_anchor_removal_picker_shows_the_technical_identity(db, lane, sysop):
-    from netbbs.link.trust import configure_trust_anchor, list_trust_anchors
+def test_trusted_reporter_removal_picker_shows_the_technical_identity(db, lane, sysop):
+    """Moved from the trust anchor screen when anchors were removed (issue
+    #1528): the removal picker and its confirmation both show the
+    technical identity, not only the familiar name."""
+    from netbbs.link.trust import configure_trust_domain, configure_trusted_reporter, list_trusted_reporters
 
     fingerprint = "abcdefghijklmnopqrstuvwxyz234567"
-    configure_trust_anchor(db, fingerprint, reason="runs the seed", actor_user_id=sysop.id)
-    # [R]emove -> the only anchor -> confirm.
-    session = FakeSession(["s", "p", "a", "r", "0", "1", "y", "b", "b", "b", "b"])
+    configure_trust_domain(db, "friends", display_name="Friends", weight=1.0, actor_user_id=sysop.id)
+    configure_trusted_reporter(
+        db, fingerprint, domain_id="friends", scopes=[("identity_integrity", "signed_equivocation")], actor_user_id=sysop.id,
+    )
+    # [R]emove -> the only reporter -> confirm.
+    session = FakeSession(["s", "p", "r", "r", "0", "1", "y", "b", "b", "b", "b"])
     _run(session, lane, sysop)
     text = _visible(_written_text(session))
     assert text.count(fingerprint) >= 2  # in the picker row and in the confirmation
-    assert list_trust_anchors(db) == []
+    assert list_trusted_reporters(db) == []
 
 
 # -- create user ----------------------------------------------------------
@@ -1190,8 +1188,9 @@ def test_user_detail_ctrl_h_shows_real_help_text_for_every_field(db, lane, sysop
     session = FakeSession(["u", "u", "/", "alice", "CTRL+H", " ", "b", "b", "b", "b"])
     _run(session, lane, sysop)
     text = _visible(_written_text(session))
-    assert "moderator/sysop capability" in text.lower()
-    assert "designed to extend to remote nodes/traffic later" in text
+    # One row per key the screen offers, not every field's full help.
+    assert "Previews gains and losses, then applies" in text
+    assert "Blocklist: refused at login even if enabled" in text
 
 
 def test_user_detail_ctrl_h_narrows_to_the_highlighted_field(db, lane, sysop):
@@ -1201,7 +1200,8 @@ def test_user_detail_ctrl_h_narrows_to_the_highlighted_field(db, lane, sysop):
     text = _visible(_written_text(session))
     # Down lands on "l" (Level, the first of _USER_DETAIL_FIELD_ORDER) --
     # only its own help should show, not every field's.
-    assert "the account's permission level" in text.lower()
+    assert "decides which boards, file areas" in text.lower()
+    assert "previews gains and losses" not in text.lower()  # the whole screen's key list
     assert "moderator scope tiers" not in text.lower()  # that's "i" (Can verify identity)'s own help
 
 
@@ -1857,6 +1857,40 @@ def test_delete_disconnects_the_targets_live_session(db, lane, sysop):
 
         assert alice_task.cancelled() or alice_task.done()
         assert "Disconnected 1" in _written_text(admin_session)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("filter_key, keys, said", [
+    ("e", ["t", "y"], "the SysOp has disabled it."),
+    ("e", ["r", "y"], "the SysOp has blocked it from logging in."),
+    ("d", ["d", "alice"], "the SysOp has deleted it."),
+])
+@pytest.mark.parametrize("reading", [True, False])
+def test_a_disconnected_caller_is_told_why(db, lane, sysop, monkeypatch, filter_key, keys, said, reading):
+    """Issue #1641. One who has stopped reading is disconnected all the same."""
+    monkeypatch.setattr("netbbs.net.session_registry.NOTICE_TIMEOUT_SECONDS", 5.0 if reading else 0.05)
+
+    class Caller(FakeSession):
+        async def write_line(self, text: str = "") -> None:
+            if not reading:
+                await asyncio.Event().wait()
+            await super().write_line(text)
+
+    async def scenario():
+        create_user(db, "alice", password="hunter2", user_level=10)
+        node_controls = _node_controls()
+        registry = node_controls.session_registry
+        alice_session = Caller()
+        alice_task = asyncio.create_task(_hold_registered(registry, alice_session))
+        await asyncio.sleep(0)
+        registry.mark_authenticated(alice_session, "alice")
+
+        admin_session = FakeSession(["u", filter_key, "0", "1", *keys, "b", "b", "b", "b"])
+        await asyncio.wait_for(admin_menu(admin_session, lane, sysop, node_controls=node_controls), timeout=10)
+
+        assert alice_task.done() and "Disconnected 1" in _written_text(admin_session)
+        assert (said in _written_text(alice_session)) is reading
 
     asyncio.run(scenario())
 
@@ -2836,11 +2870,12 @@ def test_create_board_ctrl_h_shows_real_help_text_for_every_field(db, lane, syso
     # had no help= authored at all.
     inputs = ["m", "m", "c", "CTRL+H", " ", "b", "b", "b", "b"]
     session = FakeSession(inputs)
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     assert "No help is available" not in text
     assert "posts older than this expire" in text.lower()
-    assert "inherit its default read/write/age/name-requirement" in text
+    assert "take that Community's defaults" in text
 
 
 def test_create_board_can_be_cancelled_without_creating_anything(db, lane, sysop):
@@ -3714,6 +3749,7 @@ def test_create_and_delete_area_flow(db, lane, sysop):
 def test_create_area_ctrl_h_shows_real_help_text_for_every_field(db, lane, sysop):
     inputs = ["m", "f", "c", "CTRL+H", " ", "b", "b", "b", "b"]
     session = FakeSession(inputs)
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     assert "No help is available" not in text
@@ -3870,10 +3906,14 @@ def test_prune_drafts_screen_with_nothing_stale_skips_the_confirmation_prompt(db
 def test_prune_drafts_screen_leaves_a_fresh_draft_alone(db, lane, sysop):
     """Acceptance criterion: a draft still within the retention window
     is never pruned, even while the action runs."""
+    import os
+    import time
+
     from netbbs.net.draft_storage import drafts_directory
 
     fresh = drafts_directory(db) / "bio_1.draft"
     fresh.write_text("still working on this", encoding="utf-8")
+    os.utime(fresh, (time.time(), time.time()))
 
     inputs = ["o", "p", "b", "b", "b"]
     session = FakeSession(inputs)
@@ -4232,10 +4272,11 @@ def test_create_and_delete_door_flow(db, lane, sysop, tmp_path):
 def test_create_door_ctrl_h_shows_real_help_text_for_every_field(db, lane, sysop):
     inputs = ["m", "d", "c", "CTRL+H", " ", "b", "b", "b", "b"]
     session = FakeSession(inputs)
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     assert "No help is available" not in text
-    assert "cpu/memory/process-count limits" in text.lower()
+    assert "cpu, memory and process" in text.lower()
 
 
 def test_create_door_can_be_cancelled_without_registering_anything(db, lane, sysop):
@@ -4285,10 +4326,11 @@ def test_door_requires_a_non_blank_executable_path(db, lane, sysop):
 def test_create_channel_ctrl_h_shows_real_help_text_for_every_field(db, lane, sysop):
     inputs = ["m", "l", "c", "CTRL+H", " ", "b", "b", "b", "b"]
     session = FakeSession(inputs)
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     assert "No help is available" not in text
-    assert "never inherits from its community" in text.lower()
+    assert "see and join this channel. never taken from" in text.lower()
     assert "invite-only" in text.lower() or "invite from an existing member" in text.lower()
 
 
@@ -4416,10 +4458,11 @@ def test_grant_blanket_across_all_channels(db, lane, sysop):
 def test_create_community_ctrl_h_shows_real_help_text_for_every_field(db, lane, sysop):
     inputs = ["m", "t", "c", "CTRL+H", " ", "b", "b", "b", "b"]
     session = FakeSession(inputs)
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     assert "No help is available" not in text
-    assert "delists this community from ordinary browsing" in text.lower()
+    assert "takes it off topics for everyone but sysops" in text.lower()
 
 
 def test_create_community_flow(db, lane, sysop):
@@ -5102,7 +5145,7 @@ def test_welcome_banner_ctrl_h_shows_where_to_place_the_file(db, lane, sysop):
     _run(session, lane, sysop)
     text = _written_text(session)
     _assert_wrapped_token_visible(text, str(banner_path(db)), session.terminal_width - 4)
-    assert "gallery" in text.lower()
+    assert "preview a sample" in text.lower()
 
 
 def test_welcome_banner_ctrl_h_keeps_every_piece_of_a_long_path_visible(tmp_path):
@@ -5119,6 +5162,8 @@ def test_welcome_banner_ctrl_h_keeps_every_piece_of_a_long_path_visible(tmp_path
     sysop = create_user(db, "sysop", password="hunter2", user_level=SYSOP_LEVEL)
 
     session = FakeSession(["s", "m", "s", "w", "\x08", "x", "b", "b", "b", "b", "b"])
+
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     lane.close()
@@ -5137,7 +5182,7 @@ def test_banners_and_mastheads_hub_ctrl_h_shows_generic_help(db, lane, sysop):
     session = FakeSession(["s", "m", "\x08", "x", "b", "b", "b"])
     _run(session, lane, sysop)
     text = _written_text(session)
-    assert "press Ctrl-H on that screen" in text
+    assert "on its screen says where it" in text
 
 
 def test_banners_submenu_ctrl_h_shows_generic_help(db, lane, sysop):
@@ -5146,7 +5191,7 @@ def test_banners_submenu_ctrl_h_shows_generic_help(db, lane, sysop):
     session = FakeSession(["s", "m", "s", "\x08", "x", "b", "b", "b", "b"])
     _run(session, lane, sysop)
     text = _written_text(session)
-    assert "press Ctrl-H on that screen" in text
+    assert "on its screen says where it" in text
 
 
 def test_mastheads_submenu_ctrl_h_shows_generic_help(db, lane, sysop):
@@ -5155,7 +5200,7 @@ def test_mastheads_submenu_ctrl_h_shows_generic_help(db, lane, sysop):
     session = FakeSession(["s", "m", "m", "\x08", "x", "b", "b", "b", "b"])
     _run(session, lane, sysop)
     text = _written_text(session)
-    assert "press Ctrl-H on that screen" in text
+    assert "on its screen says where it" in text
 
 
 # -- main-menu masthead (issue #161) ---------------------------------------
@@ -5642,10 +5687,12 @@ def test_masthead_ctrl_h_shows_where_to_place_the_file(db, lane, sysop):
     from netbbs.net.main_menu_banner import main_menu_banner_path
 
     session = FakeSession(["s", "m", "m", "m", "\x08", "x", "b", "b", "b", "b", "b"])
+
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     _assert_wrapped_token_visible(text, str(main_menu_banner_path(db)), session.terminal_width - 4)
-    assert "gallery" in text.lower()
+    assert "preview a sample" in text.lower()
 
 
 # -- door gallery (issue #172 follow-up) -------------------------------------
@@ -6257,7 +6304,7 @@ def test_logoff_banner_ctrl_h_shows_where_to_place_the_file(db, lane, sysop):
     _run(session, lane, sysop)
     text = _written_text(session)
     _assert_wrapped_token_visible(text, str(logoff_banner_path(db)), session.terminal_width - 4)
-    assert "gallery" in text.lower()
+    assert "preview a sample" in text.lower()
 
 
 # -- new-account banner (before signup) ----------------------------------
@@ -6575,10 +6622,12 @@ def test_board_list_masthead_ctrl_h_shows_where_to_place_the_file(db, lane, syso
     from netbbs.net.board_list_banner import board_list_banner_path
 
     session = FakeSession(["s", "m", "m", "d", "\x08", "x", "b", "b", "b", "b", "b"])
+
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     _assert_wrapped_token_visible(text, str(board_list_banner_path(db)), session.terminal_width - 4)
-    assert "gallery" in text.lower()
+    assert "preview a sample" in text.lower()
 
 
 # -- file area masthead ----------------------------------------------------
@@ -6746,12 +6795,14 @@ def test_chat_channel_picker_masthead_ctrl_h_shows_where_to_place_the_file(db, l
     from netbbs.net.chat_channel_picker_banner import chat_channel_picker_banner_path
 
     session = FakeSession(["s", "m", "m", "c", "\x08", "x", "b", "b", "b", "b", "b"])
+
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
     _run(session, lane, sysop)
     text = _written_text(session)
     _assert_wrapped_token_visible(
         text, str(chat_channel_picker_banner_path(db)), session.terminal_width - 4
     )
-    assert "gallery" in text.lower()
+    assert "preview a sample" in text.lower()
 
 
 def test_theme_colors_menu_shows_default_status_for_all_three_slots(db, lane, sysop):
@@ -6791,8 +6842,10 @@ def test_backing_out_of_a_changed_color_leaves_the_override_unset(db, lane, syso
     from netbbs.net.node_theme import header_color_override
 
     # Change a field, then [B]ack and confirm discarding the draft.
-    session = FakeSession(["s", "c", "h", "0,255,0", "b", "y", "b", "b"])
+    session = FakeSession(["s", "c", "0", "2", "0,255,0", "b", "y", "b", "b"])
     _run(session, lane, sysop)
+    assert "Header: 0,255,0" in _visible(_written_text(session))  # there was a draft to discard
+    assert "Discard unsaved changes?" in _visible(_written_text(session))
     assert "updated." not in _written_text(session)
     assert header_color_override(db) is None
 
@@ -6818,8 +6871,11 @@ def test_an_out_of_range_rgb_component_is_rejected_with_no_change(db, lane, syso
 def test_blank_input_makes_no_change(db, lane, sysop):
     from netbbs.net.node_theme import accent_color_override
 
-    session = FakeSession(["s", "c", "a", "", "b", "b", "b"])
+    session = FakeSession(["s", "c", "0", "1", "", "b", "b", "b"])
     _run(session, lane, sysop)
+    assert "Accent color: R,G,B" in _visible(_written_text(session))  # the field was opened
+    assert "Discard unsaved changes?" not in _visible(_written_text(session))
+    assert "Not a valid" not in _written_text(session)  # blank is an answer, not a wrong one
     assert "updated." not in _written_text(session)
     assert accent_color_override(db) is None
 
@@ -6844,8 +6900,10 @@ def test_backing_out_of_a_clear_leaves_the_override_in_place(db, lane, sysop):
     from netbbs.net.node_theme import clock_color_override, set_clock_color_override
 
     set_clock_color_override(db, (10, 20, 30))
-    session = FakeSession(["s", "c", "c", "default", "b", "y", "b", "b"])
+    session = FakeSession(["s", "c", "0", "3", "default", "b", "y", "b", "b"])
     _run(session, lane, sysop)
+    assert "Clock:  default" in _visible(_written_text(session))  # there was a draft to discard
+    assert "Discard unsaved changes?" in _visible(_written_text(session))
     assert "reverted" not in _written_text(session)
     assert clock_color_override(db) == (10, 20, 30)
 
@@ -7540,8 +7598,14 @@ def test_timestamp_settings_screen_blank_leaves_both_unchanged(db, lane, sysop):
     # Visit both fields but decline each -- a blank format answer keeps
     # it unchanged; backing out of the timezone picker without picking
     # anything (pick_item's own "b") does the same for that field.
-    session = FakeSession(["s", "t", "f", "", "z", "b", "b", "b", "b"])
+    session = FakeSession(["s", "t", "0", "1", "", "0", "2", "b", "b", "b", "b"])
     _run(session, lane, sysop)
+    text = _visible(_written_text(session))
+    assert "Timestamp format (Enter saves" in text and "Timestamp display › Timezone" in text  # both were opened
+    assert "invalid" not in text
+    assert db.connection.execute(
+        "SELECT COUNT(*) FROM moderation_log WHERE action LIKE 'set_display_%'"
+    ).fetchone()[0] == 0
     assert resolve_display_preferences(db) == before
 
 
@@ -7742,6 +7806,29 @@ def test_live_backup_screen_creates_a_complete_backup_with_configured_identity(
     assert (destination / "manifest.json").exists()
     assert "BACKUP COMPLETE" in _visible(_written_text(session))
     assert "This is a local backup" in _written_text(session)
+
+
+def test_live_backup_screen_names_files_the_backup_is_without(db, lane, sysop):
+    from pathlib import Path
+
+    from netbbs.files.areas import create_file_area
+    from netbbs.files.entries import upload_file
+
+    area = create_file_area(db, "Games", creator=sysop)
+    for number in range(5):
+        entry = upload_file(db, area, sysop, f"game{number}.zip", b"game %d" % number)
+        Path(entry.storage_path).unlink()
+    identity_dir = db.path.parent / "identity"
+    identity_dir.mkdir()
+    session = FakeSession(["o", "f", "c", "y", "b", "b", "b"])
+
+    asyncio.run(admin_menu(session, lane, sysop, node_controls=_node_controls(backup_identity_dir=identity_dir)))
+
+    text = _normalized_visible(_written_text(session))
+    assert "BACKUP COMPLETE" in text
+    assert "5 stored files are missing or damaged" in text
+    assert '"game2.zip" in file area "Games": missing' in text
+    assert "game3.zip" not in text and "...and 2 more: python -m netbbs.backup verify" in text
 
 
 def test_dashboard_refreshes_its_backup_summary_after_quick_action(
@@ -8200,7 +8287,7 @@ def test_managed_dns_abandoned_replacement_still_offers_cancel_change(
 
     cancelled = []
 
-    async def fake_cancel(_session, _lane):
+    async def fake_cancel(_session, _lane, _actor=None):
         cancelled.append(True)
 
     monkeypatch.setattr("netbbs.net.admin_system.cancel_registration_rename", fake_cancel)
@@ -8428,6 +8515,83 @@ def test_outbox_cancels_a_retrying_item(db, lane, sysop):
     assert "[C]ancel (stop retrying) [B]ack" in text
     assert "Cancelled -- status is now 'cancelled'." in text
     assert [entry.status for entry in list_work_items(db)] == ["cancelled"]
+
+
+def _cancelled_work_item(db, sysop):
+    from netbbs.link.work_items import KIND_LINK_MAIL_DELIVERY, cancel_work_item, enqueue_work_item_without_commit, record_failure
+
+    item = enqueue_work_item_without_commit(db, kind=KIND_LINK_MAIL_DELIVERY, reference_id="msg1", target_fingerprint="fp1")
+    record_failure(db, item, error="connection refused")
+    return cancel_work_item(db, item.id, cancelled_by=sysop)
+
+
+def test_outbox_replays_a_cancelled_item(db, lane, sysop):
+    # Issue #1529: a SysOp who cancelled an item by mistake gets it back
+    # from the console. The outcome shows on the Outbox's next redraw and
+    # the replay is audited like any other.
+    from netbbs.link.work_items import list_work_items
+    from netbbs.moderation.log import list_actions_for_object
+
+    item = _cancelled_work_item(db, sysop)
+    session = FakeSession(["o", "o", "i", "0", "1", "r", "b", "b", "b"])
+    asyncio.run(admin_menu(session, lane, sysop, link_context=_link_context()))
+
+    text = _normalized_visible(_written_text(session))
+    assert "Cancelled: 1" in text
+    assert "[I]tems needing attention" in text
+    assert "cancelled, 1 attempt(s)" in text  # the picker row
+    assert "[R]eplay now [D]elete [B]ack" in text
+    assert "[C]ancel (stop retrying)" not in text
+    assert "Replayed -- status is now 'pending'." in text
+    assert "Press any key" not in text
+    assert [entry.status for entry in list_work_items(db)] == ["pending"]
+    assert [e.action for e in list_actions_for_object(db, "link_work_item", item.id)][-1] == "replay_link_work_item"
+
+
+def test_outbox_deletes_a_cancelled_item(db, lane, sysop):
+    from netbbs.link.work_items import list_work_items
+
+    _cancelled_work_item(db, sysop)
+    session = FakeSession(["o", "o", "i", "0", "1", "d", "y", "b", "b", "b"])
+    asyncio.run(admin_menu(session, lane, sysop, link_context=_link_context()))
+
+    text = _normalized_visible(_written_text(session))
+    assert "Delete this work item for good? The letter stays expired." in text
+    assert "Deleted the link_mail_delivery to " in text
+    assert list_work_items(db) == []
+
+
+def test_outbox_cancelled_item_help_names_replay_and_delete(db, lane, sysop):
+    from netbbs.net.char_input import HELP_KEY
+
+    _cancelled_work_item(db, sysop)
+    session = FakeSession(["o", "o", "i", "0", "1", HELP_KEY, " ", "b", "b", "b", "b"])
+    asyncio.run(admin_menu(session, lane, sysop, link_context=_link_context()))
+
+    text = _normalized_visible(_written_text(session))
+    assert "Retry from scratch; un-expires its letter" in text
+    assert "Forget it; its letter stays expired" in text
+    assert "Stop retrying; its letter expires" not in text
+
+
+def test_outbox_offers_no_items_for_pending_or_pushed_work(db, lane, sysop):
+    # Pending goes out on its own next sync pass and pushed already went:
+    # neither is listed, so neither can be replayed from the console.
+    from netbbs.link.work_items import KIND_LINK_MAIL_ACK, KIND_LINK_MAIL_DELIVERY, enqueue_work_item_without_commit, record_success
+
+    enqueue_work_item_without_commit(db, kind=KIND_LINK_MAIL_DELIVERY, reference_id="msg1", target_fingerprint="fp1")
+    pushed = enqueue_work_item_without_commit(db, kind=KIND_LINK_MAIL_ACK, reference_id="ack1", target_fingerprint="fp1")
+    record_success(db, pushed)
+
+    session = FakeSession(["o", "o", "b", "b", "b"])
+    asyncio.run(admin_menu(session, lane, sysop, link_context=_link_context()))
+
+    text = _normalized_visible(_written_text(session))
+    assert "Pending: 1" in text
+    assert "Pushed: 1" in text
+    assert "Nothing currently retrying, dead-lettered or cancelled." in text
+    assert "[I]tems needing attention" not in text
+    assert "[R]eplay now" not in text
 
 
 # -- Link status (issue #60, narrow scope) -----------------------------------
@@ -9361,11 +9525,16 @@ def test_menu_shows_notice_when_a_telemetry_panel_forces_descriptions_off(db, la
     from netbbs.net.menu_description_preference import set_menu_description_level
     set_menu_description_level(db, sysop, "detailed")
 
+    # At 24 rows Operations has room for one-line descriptions (issue #840), and
+    # only the landing page's own note was ever found here: 18 rows is where its
+    # panel does force them off, so look at its screen alone.
     session = FakeSession(["o", "b", "b"])
     session.terminal_width = 40
-    session.terminal_height = 24
+    session.terminal_height = 18
     _run(session, lane, sysop)
     text = _visible(_written_text(session))
+    text = text[text.index("Observe the running node"):]
+    text = text[:text.index("Choice: ")]
     # Word-wrapped at this width, same as menu_grid's own equivalent
     # notice would be -- check both halves landed rather than the full
     # sentence as one unbroken substring.
@@ -10513,7 +10682,7 @@ def test_sysop_can_stop_sharing_with_a_recipient_and_is_told_what_that_does(db, 
     assert list_attestation_recipients(db) == []
     text = " ".join(_visible(_written_text(session)).split())
     assert "Attestation recipient removed and audited." in text
-    assert "What the node already holds stays with it until each attestation expires" in text
+    assert "a node running NetBBS then forgets everything it holds from this one" in text
 
 
 def test_declining_the_confirm_keeps_the_recipient(db, lane, sysop):

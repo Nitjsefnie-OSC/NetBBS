@@ -45,9 +45,12 @@ import nacl.signing
 
 from netbbs.net.redraw_preference import start_new_account_redrawing_in_place
 from netbbs.backup import running_node_pid
+from netbbs.digits import bounded_number
 from netbbs.link.key_rotation import KeyRotationError, rotate_offline
 from netbbs.net.confirm import prompt_yes_no
 from netbbs.auth.users import (
+    MIN_REGISTRATION_PASSWORD_LENGTH,
+    PASSWORD_TOO_SHORT,
     SYSOP_LEVEL,
     AuthError,
     User,
@@ -98,7 +101,7 @@ async def run_admin_session(session: Session, db: Database, as_username: str | N
         # running this tool again is where it picks the name. A no-op in
         # the bootstrap session itself (the node still has not started)
         # and on every node that owes no such registration.
-        await offer_deferred_registration(session, lane)
+        await offer_deferred_registration(session, lane, actor)
         await admin_menu(session, lane, actor)
     finally:
         lane.close()
@@ -244,6 +247,10 @@ async def _resolve_actor(session: Session, lane: DatabaseLane, as_username: str 
         name_of=lambda u: u.username,
         stable_id_of=lambda u: u.id,
         title="Attribute this session to which SysOp?",
+        help_about=(
+            "Every active SysOp account. What you do in this session is recorded in the audit log as the "
+            "one you pick; --as picks one on the command line instead."
+        ),
         empty_message="No SysOp accounts.",
         accent_color=await lane.run(effective_accent_color_256),
     )
@@ -346,16 +353,20 @@ async def _bootstrap_first_sysop(session: Session, lane: DatabaseLane) -> User:
 
 
 async def _prompt_password(session: Session) -> str | None:
-    await session.write("Password: ")
-    first = await session.read_line(echo=False)
-    if not first:
-        return None
-    await session.write("Confirm password: ")
-    second = await session.read_line(echo=False)
-    if first != second:
-        await session.write_line("Passwords did not match -- try again.\r\n")
-        return None
-    return first
+    """The first SysOp's own password, held to the length a caller's is
+    (issue #1640). A slip asks again; Enter alone goes back."""
+    while True:
+        await write_prompt(session, f"Password (min {MIN_REGISTRATION_PASSWORD_LENGTH} characters, Enter to go back): ")
+        first = await session.read_line(echo=False)
+        if not first:
+            return None
+        if len(first) < MIN_REGISTRATION_PASSWORD_LENGTH:
+            await session.write_line(f"{PASSWORD_TOO_SHORT} Try again.")
+            continue
+        await write_prompt(session, "Confirm password: ")
+        if await session.read_line(echo=False) == first:
+            return first
+        await session.write_line("Passwords did not match. Try again.")
 
 
 async def _prompt_pubkey(session: Session) -> nacl.signing.VerifyKey | None:
@@ -381,18 +392,94 @@ def run_ftn_import_nodelist(db: Database, network_name: str, path: Path, *, as_u
         if actor is None:
             raise ValueError(f"--as {as_username!r} is not an active SysOp-level account")
     from netbbs.ftn.networks import list_networks
-    from netbbs.ftn.nodelist import MAX_NODELIST_BYTES, import_nodelist
+    from netbbs.ftn.nodelist import HOW_MANUAL, import_list
+    from netbbs.ftn.nodelist_feed import read_list_file
     from netbbs.moderation.log import record_action
 
     network = next((n for n in list_networks(db) if n.name.casefold() == network_name.casefold()), None)
     if network is None:
         names = ", ".join(n.name for n in list_networks(db)) or "none"
         raise ValueError(f"no FTN network called {network_name!r} (networks: {names})")
-    if path.stat().st_size > MAX_NODELIST_BYTES:
-        raise ValueError(f"{path.name} is over {MAX_NODELIST_BYTES // (1024 * 1024)} MiB")
-    count = import_nodelist(db, network.id, path.read_bytes().decode("cp437", errors="replace"))
+    outcome = import_list(db, network.id, read_list_file(path, network), how=HOW_MANUAL, require_crc=False)
+    count = outcome.nodes
     record_action(db, actor=actor, action="import_ftn_nodelist", detail=f"{network.name}: {count} nodes from {path.name}")
-    return f"Imported {count} nodes for {network.name} from {path.name}."
+    day = f" (day {outcome.day:03d})" if outcome.day is not None else ""
+    return f"Imported {count} nodes for {network.name} from {path.name}{day}."
+
+
+# --- FTN transport (issues #1467, #1468) ---
+
+
+def run_ftn_listen(db: Database, *, host: str | None = None, port: str | None = None, tls_port: str | None = None,
+                   tls_cert: str | None = None, tls_key: str | None = None,
+                   as_username: str | None = None) -> list[str]:
+    """`ftn-listen`: change the options given, then the lines describing
+    where the node answers BinkP (design doc §6.8). Raises `ValueError`
+    saying why nothing was changed. The running node picks a change up
+    within a minute."""
+    from netbbs.config import get_config, set_config
+    from netbbs.ftn.listener import (
+        HOST_CONFIG_KEY,
+        PORT_CONFIG_KEY,
+        TLS_CERT_CONFIG_KEY,
+        TLS_KEY_CONFIG_KEY,
+        TLS_PORT_CONFIG_KEY,
+        listen_settings,
+    )
+    from netbbs.ftn.binkp import DEFAULT_PORT
+    from netbbs.ftn.transport import parse_listen_hosts
+    from netbbs.moderation.log import record_action
+
+    def _port(text: str, label: str, *, allow_off: bool) -> str:
+        text = text.strip().lower()
+        if allow_off and text in ("", "off"):
+            return ""
+        if not bounded_number(text, 65535):
+            raise ValueError(f"{label} must be 1-65535{' or off' if allow_off else ''}")
+        return str(int(text))
+
+    changes: dict[str, str] = {}
+    if host is not None:
+        changes[HOST_CONFIG_KEY] = " ".join(parse_listen_hosts(host))
+    if port is not None:
+        changes[PORT_CONFIG_KEY] = _port(port, "--port", allow_off=False)
+    if tls_port is not None:
+        changes[TLS_PORT_CONFIG_KEY] = _port(tls_port, "--tls-port", allow_off=True)
+    for value, key, label in ((tls_cert, TLS_CERT_CONFIG_KEY, "--tls-cert"), (tls_key, TLS_KEY_CONFIG_KEY, "--tls-key")):
+        if value is not None:
+            if value and not Path(value).is_file():
+                raise ValueError(f"{label}: {value} is not a file")
+            changes[key] = str(Path(value).resolve()) if value else ""
+    if changes:
+        actor = None
+        if as_username is not None:
+            actor = next((u for u in list_users(db) if u.username == as_username and u.user_level >= SYSOP_LEVEL
+                          and u.disabled_at is None), None)
+            if actor is None:
+                raise ValueError(f"--as {as_username!r} is not an active SysOp-level account")
+        merged = {key: get_config(db, key) or "" for key in (PORT_CONFIG_KEY, TLS_PORT_CONFIG_KEY, TLS_CERT_CONFIG_KEY)}
+        merged.update(changes)
+        if merged[TLS_PORT_CONFIG_KEY] and merged[TLS_PORT_CONFIG_KEY] == (merged[PORT_CONFIG_KEY] or str(DEFAULT_PORT)):
+            raise ValueError("the TLS port must differ from the answer port")
+        if merged[TLS_PORT_CONFIG_KEY] and not merged[TLS_CERT_CONFIG_KEY]:
+            raise ValueError("answering over TLS needs --tls-cert")
+        for key, value in changes.items():
+            set_config(db, key, value)
+        record_action(db, actor=actor, action="set_ftn_listen",
+                      detail=" ".join(f"{key}={value or '(none)'}" for key, value in changes.items()))
+    settings = listen_settings(db)
+    lines = [
+        f"Answers BinkP on port {settings.port}, "
+        f"{'on ' + ', '.join(settings.hosts) if settings.hosts else 'on every address, IPv6 and IPv4'}.",
+        (f"Answers BinkP over TLS on port {settings.tls_port} with {settings.tls_cert}"
+         + (f" and {settings.tls_key}." if settings.tls_key else ".")) if settings.tls_port
+        else "Does not answer over TLS.",
+        "Only while an enabled network answers calls; a running node picks a change up within a minute.",
+    ]
+    return lines
+
+
+# --- end FTN transport ---
 
 
 def run_export_node_map(db: Database, identity_dir: Path, output: Path | None) -> str | None:
@@ -502,15 +589,33 @@ def build_parser() -> argparse.ArgumentParser:
         "ftn-import-nodelist",
         help="import an FTN network's nodelist, for direct netmail",
         description=(
-            "Replace an FTN network's stored nodelist with the given (unpacked) nodelist file. "
+            "Replace an FTN network's stored nodelist with the given nodelist file, or the list in a ZIP; "
+            "its CRC-16 is checked when its first line carries one. "
             "Netmail to a node the list says answers BinkP then goes to it directly; the rest goes "
             "via the uplink. The console does the same from Node, Echomail & netmail (FTN), [N]odelist import. "
             "Safe while the node runs."
         ),
     )
     nodelist.add_argument("network", help="the network's name, as in Settings, FTN networks")
-    nodelist.add_argument("path", type=Path, help="the nodelist file, e.g. FSXNET.123")
+    nodelist.add_argument("path", type=Path, help="the nodelist file, e.g. FSXNET.123, or a ZIP of it")
     _add_common(nodelist, defaults=False)
+    # --- FTN transport (issues #1467, #1468) ---
+    listen = subcommands.add_parser(
+        "ftn-listen",
+        help="show or set where the node answers FTN (BinkP) calls",
+        description=(
+            "Show where the node answers BinkP calls, for every FTN network, or change it with the "
+            "options below. The console sets the same in Settings, Echomail & netmail (FTN), under a "
+            "network's Calls and Transport. Safe while the node runs."
+        ),
+    )
+    listen.add_argument("--host", help="IP addresses to answer on, separated by spaces or commas; '' for every address")
+    listen.add_argument("--port", help="the answer port (24554 by default)")
+    listen.add_argument("--tls-port", help="also answer BinkP over TLS on this port (usually 24553); 'off' to stop")
+    listen.add_argument("--tls-cert", help="PEM certificate file for the TLS port; '' to clear")
+    listen.add_argument("--tls-key", help="PEM private key file, if not in the certificate file; '' to clear")
+    _add_common(listen, defaults=False)
+    # --- end FTN transport ---
     export_map = subcommands.add_parser(
         "export-node-map",
         help="print the node map as a caller sees it, as JSON",
@@ -573,6 +678,18 @@ def main(argv: list[str] | None = None) -> None:
             raise SystemExit(terminal_wrapped(f"Not imported: {exc}", stream=sys.stderr)) from exc
         finally:
             db.close()
+        return
+
+    if args.command == "ftn-listen":  # issues #1467, #1468
+        try:
+            lines = run_ftn_listen(db, host=args.host, port=args.port, tls_port=args.tls_port,
+                                   tls_cert=args.tls_cert, tls_key=args.tls_key, as_username=args.as_username)
+        except ValueError as exc:
+            raise SystemExit(terminal_wrapped(f"Not changed: {exc}", stream=sys.stderr)) from exc
+        finally:
+            db.close()
+        for line in lines:
+            print_wrapped(line)
         return
 
     if args.command == "export-node-map":

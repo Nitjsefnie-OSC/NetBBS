@@ -146,6 +146,7 @@ async def edit_ansi_art(
     unicode_style: bool = False,
     collapsed: bool = False,
     offer_recovery: bool = True,
+    keep_draft: bool = False,
 ) -> bytes | None:
     """
     Run a WYSIWYG ANSI art editing session against `session`, returning
@@ -164,6 +165,10 @@ async def edit_ansi_art(
     already made it with its own Resume/Discard/Back choice (a board's art
     post, issue #711): nothing is asked, `initial_bytes` is loaded, and a
     draft on disk stays until this session's autosave or save replaces it.
+
+    `keep_draft` (issue #1624) is for a caller that shows the drawing again
+    before storing it: saving writes it to the draft instead of deleting the
+    draft, and the caller deletes it once the drawing is posted or discarded.
     """
     buffer = ScreenBuffer(width, height)
 
@@ -197,6 +202,15 @@ async def edit_ansi_art(
     autosave_task = asyncio.create_task(
         _autosave_loop(state, draft_path, autosave_interval_seconds)
     )
+
+    def _finish() -> bytes:
+        result = _saved_bytes(buffer, loaded_sauce)
+        if keep_draft:
+            _write_draft(state, draft_path)
+        else:
+            _delete_draft(draft_path)
+        return result
+
     try:
         previous = buffer.snapshot()
         await session.write_art(full_render_ansi(previous))
@@ -210,9 +224,7 @@ async def edit_ansi_art(
                     return None
                 outcome = await _confirm_quit(session)
                 if outcome == "save":
-                    result = _saved_bytes(buffer, loaded_sauce)
-                    _delete_draft(draft_path)
-                    return result
+                    return _finish()
                 if outcome == "discard":
                     _delete_draft(draft_path)
                     return None
@@ -231,9 +243,7 @@ async def edit_ansi_art(
                 continue
 
             if key.kind == EditorKeyKind.CTRL and key.char == "o":
-                result = _saved_bytes(buffer, loaded_sauce)
-                _delete_draft(draft_path)
-                return result
+                return _finish()
 
             if key.kind == EditorKeyKind.CTRL and key.char == "l":
                 # Ctrl+L repaints everything, as it does at every picker
@@ -269,15 +279,12 @@ async def edit_ansi_art(
                         "  Ctrl+X         quit -- Save, Discard, or Cancel",
                         "  Ctrl+G         this help",
                         "",
-                        "Typing a character (a space too) paints it over whatever is",
-                        "at the cursor, in the current colors, and moves one cell right.",
-                        "At the end of a row the cursor stays put: press Enter for the",
-                        "next row. Retyping a shorter line leaves the old line's end",
-                        "in place; Ctrl+K clears it.",
+                        "Typing a character (a space too) paints it over the cell at the cursor in",
+                        "the current colors and moves right; at a row's end the cursor stays put.",
+                        "Retyping a shorter line leaves the old line's end; Ctrl+K clears it.",
                         "",
-                        "Work is autosaved periodically -- a dropped connection or",
-                        "crash offers to resume the draft the next time this same",
-                        "target is opened for editing.",
+                        "Your work is saved as you go: after a dropped connection, opening the same",
+                        "drawing again offers to resume it.",
                     ],
                     unicode_style=unicode_style,
                 )
@@ -477,10 +484,9 @@ async def _repaint(session: Session, state: _EditorState) -> Snapshot:
 
 async def _redraw(session: Session, state: _EditorState, previous: Snapshot) -> Snapshot:
     current = state.buffer.snapshot()
-    diff = diff_ansi(previous, current)
-    if diff:
-        await session.write_art(diff)
-    await _flush(session, state)
+    # One write per keystroke, as in `netbbs.net.prose_editor._redraw`:
+    # the status line is plain ASCII, which `write_art` sends unchanged.
+    await session.write_art(diff_ansi(previous, current) + _status_and_cursor(session, state))
     return current
 
 
@@ -493,6 +499,11 @@ async def _flush(session: Session, state: _EditorState) -> None:
     cursor to the logical edit position -- called after every action,
     so the SysOp always sees exactly where they are and what they'll
     paint with next, matching how a real terminal editor behaves."""
+    await session.write(_status_and_cursor(session, state))
+
+
+def _status_and_cursor(session: Session, state: _EditorState) -> str:
+    """`_flush`'s output, as one string."""
     fg_label = _PALETTE[state.current_fg] if state.current_fg is not None else "default"
     bg_label = _PALETTE[state.current_bg] if state.current_bg is not None else "default"
     if state.buffer.width < _FULL_STATUS_WIDTH:
@@ -531,10 +542,12 @@ async def _flush(session: Session, state: _EditorState) -> None:
     # every redraw. `terminal_width` is already a column short there; the
     # canvas itself keeps its full width.
     status = truncate(status, min(state.buffer.width, session.terminal_width))
-    await session.write(move_cursor(state.buffer.height + _STATUS_ROW_OFFSET, 1))
-    await session.write(clear_line())
-    await session.write(colored(status, fg_color=MUTED_COLOR))
-    await session.write(move_cursor(state.row + 1, state.col + 1))
+    return (
+        move_cursor(state.buffer.height + _STATUS_ROW_OFFSET, 1)
+        + clear_line()
+        + colored(status, fg_color=MUTED_COLOR)
+        + move_cursor(state.row + 1, state.col + 1)
+    )
 
 
 async def _offer_draft_recovery(session: Session) -> bool:

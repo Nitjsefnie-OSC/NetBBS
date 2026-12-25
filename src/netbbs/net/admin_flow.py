@@ -129,8 +129,8 @@ from netbbs.rendering import (
     colored,
     counts_row,
     cut_to_width,
+    fit_menu,
     highlight_result,
-    menu_grid,
     menu_key,
     reject_keystroke,
     sanitize_text,
@@ -153,6 +153,7 @@ from netbbs.net.admin_ui import (
     _degrade_description_level,
     _fitted_menu,
     _menu_row,
+    _pending_notice_rows,
     _show_report,
     _wrap_counts_panel,
     _wrap_panel_sentence,
@@ -446,9 +447,8 @@ async def admin_menu(
             console, quick = _admin_menu_entries(node_controls, link_context)
             await show_menu_help(
                 session, "SysOp console help", [*console, *quick],
-                about="The landing page of the SysOp console: the node's health and what waits for "
-                      "you above, every area of the console below. Quick keys jump straight to a "
-                      "screen that also sits deeper in the menus.",
+                about="Above: the node's health and what waits for you. Below: every area of the "
+                      "console, then quick keys for screens that also sit deeper in the menus.",
                 header_color=dashboard_state["header_color"], unicode_style=dashboard_state["unicode_style"],
             )
             await _draw_admin_menu(session, lane, user, node_controls=node_controls,
@@ -658,7 +658,8 @@ async def _away_screen(session: Session, lane: DatabaseLane, user: User) -> None
             _announce_line(session, "You are no longer marked away.")
             return
         if choice == HELP_KEY:
-            help_entries = [MenuEntry(label=menu_key("S", "et"), brief="A one-line notice, optional date")]
+            help_entries = [MenuEntry(label=menu_key("S", "et"),
+                                      brief="Line and optional return date")]
             if notice is not None:
                 help_entries.append(MenuEntry(label=menu_key("E", "nd it"), brief="Stop being marked away"))
             header_color, unicode_style = await lane.run(
@@ -666,8 +667,10 @@ async def _away_screen(session: Session, lane: DatabaseLane, user: User) -> None
             )
             await show_menu_help(
                 session, "Away notice help", help_entries,
-                about="Tell members you are away. The notice shows beside your name under Operators; "
-                      "it changes none of your permissions.",
+                about="Tell members you are away. The notice shows beside your name under Operators, and "
+                      "when everyone who can approve accounts is away, new callers waiting for approval "
+                      "are told who is back first. A return date ends it by itself the day after. It "
+                      "changes none of your permissions.",
                 header_color=header_color, unicode_style=unicode_style,
             )
             continue
@@ -994,25 +997,24 @@ async def _draw_admin_menu(
         )
 
     console, quick = _admin_menu_entries(node_controls, link_context)
-    # The landing page is the one console screen that had no answer to a short
-    # terminal: a twelve-row health panel over a described two-section menu is
-    # 32 rows, so on the classic 24 its own title and the top of the panel had
-    # scrolled away before `Choice:` appeared. The sub-consoles already compact
-    # their panels and drop descriptions (`_degrade_description_level`); here
-    # the same two steps are *measured* rather than estimated -- the full panel
-    # with the menu as asked for, then the compact panel, then the compact
-    # panel over an undescribed menu -- and the first that fits is drawn.
-    def _menu(level: str) -> str:
-        return menu_grid(
-            [("Console", console), ("Quick", quick)],
-            width=session.terminal_width, height=session.terminal_height, description_level=level,
-        )
-
+    # The landing page's answer to a short terminal: a twelve-row health panel
+    # over a described two-section menu is 32 rows, so on the classic 24 its own
+    # title and the top of the panel had scrolled away before `Choice:`
+    # appeared. The full panel is drawn only over the menu as asked for;
+    # otherwise the compact panel, over whatever form of the menu fits under it
+    # (`fit_menu`). On a Linked node with something to attend to, the compact
+    # panel and an undescribed menu still made 26 rows (issue #1639).
+    sections = [("Console", console), ("Quick", quick)]
     framed = unicode_style and min(session.terminal_width, 78) >= 4
     title_rows = 3 + (0 if state["redraw_in_place"] else 1)
+    notice_rows = _pending_notice_rows(session)
 
-    def _rows(panel: list[str], menu: str) -> int:
-        return title_rows + len(panel) + (2 if framed else 0) + 1 + menu.count("\r\n") + 1 + 1
+    def _used_rows(panel: list[str]) -> int:
+        # A framed row fits its frame; a bare one wraps at the terminal's edge.
+        panel_rows = len(panel) + 2 if framed else sum(
+            wrap_terminal_text(line, session.terminal_width).count("\r\n") + 1 for line in panel
+        )
+        return title_rows + panel_rows + notice_rows + 1
 
     compact = _compact_dashboard_panel(
         state, node_badge=node_badge, active_sessions=active_sessions, link_context=link_context,
@@ -1024,18 +1026,19 @@ async def _draw_admin_menu(
     health.extend(away_lines)
     compact.extend(away_lines)
     level = state["description_level"]
-    # Before hiding the descriptions, each on its entry's own line (issue #840).
-    fallbacks = ((health, level), (compact, level), (compact, "inline"), (compact, "off"))
-    for panel, menu_level in fallbacks if level != "off" else ((health, level), (compact, level)):
-        menu = _menu(menu_level)
-        if _rows(panel, menu) <= session.terminal_height:
-            break
-    await _write_panel(session, panel, unicode_style=unicode_style, header_color=state["header_color"])
-    await session.write_line("\r\n" + menu)
-    if menu_level == "off" and level != "off" and "Descriptions hidden" not in menu:
-        await session.write_line(
-            colored("Descriptions hidden -- terminal too short to show them.", fg_color=MUTED_COLOR)
+    panel = health
+    menu = fit_menu(
+        sections, width=session.terminal_width, height=session.terminal_height,
+        used_rows=_used_rows(health), description_level=level,
+    )
+    if menu.reduced:
+        panel = compact
+        menu = fit_menu(
+            sections, width=session.terminal_width, height=session.terminal_height,
+            used_rows=_used_rows(compact), description_level=level,
         )
+    await _write_panel(session, panel, unicode_style=unicode_style, header_color=state["header_color"])
+    await session.write_line(f"\r\n{menu.text}" if menu.spaced else menu.text)
     await _choice_prompt(session)
     return state
 
@@ -1456,7 +1459,7 @@ def _operations_menu_entries(
         MenuEntry(label=menu_key("F", "ull backups"), brief="Create and review complete backups"),
         MenuEntry(label=menu_key("P", "rune drafts"), brief="Clean up old unsaved drafts"),
         MenuEntry(label=menu_key("S", "earch indexes"), brief="Check and rebuild Find's indexes"),
-        MenuEntry(label=menu_key("A", "udit log"), brief="Moderation action history"),
+        MenuEntry(label=menu_key("A", "udit log"), brief="Moderation and admin actions"),
         MenuEntry(label=menu_key("E", "rror log"), brief="Warnings and errors in netbbs.log"),
         MenuEntry(label=menu_key("M", "ail"), brief="Mailbox sizes, refused Link mail"),
     ]

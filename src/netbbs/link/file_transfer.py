@@ -31,11 +31,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from netbbs.boards.content_id import compute_content_id
-from netbbs.files.storage import move_temp_file_into_storage, new_incoming_temp_path
+from netbbs.files.storage import move_temp_file_into_storage, new_incoming_temp_path, storage_path_for
 from netbbs.link.events import FileDescriptor
 from netbbs.link.files import RemoteFile
 from netbbs.storage.database import Database
-from netbbs.timeutil import utc_now_iso
+from netbbs.timeutil import carried_utc_iso, utc_now_iso
 
 
 class FileTransferError(Exception):
@@ -353,7 +353,8 @@ def _finalize_transfer(db: Database, transfer_id: str, *, temp_path: str, remote
             remote_file.file_id, remote_file.area_id, remote_file.filename, remote_file.description,
             remote_file.size_bytes, reassembled_sha256, str(storage_path),
             f"remote@{remote_file.origin_fingerprint}", remote_file.origin_fingerprint,
-            remote_file.created_at,
+            # Again here, for an entry catalogued before issue #1631.
+            carried_utc_iso(remote_file.created_at),
         ),
     )
     db.connection.execute(
@@ -408,7 +409,7 @@ def build_chunk_for_serving(
             f"chunk_index {chunk_index} is out of range for file_id {file_id!r} ({total_size} bytes)"
         )
 
-    with open(row["storage_path"], "rb") as handle:
+    with open(storage_path_for(db, row["sha256"]), "rb") as handle:
         handle.seek(offset)
         chunk_bytes = handle.read(chunk_size)
 

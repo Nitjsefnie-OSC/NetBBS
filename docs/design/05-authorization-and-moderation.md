@@ -22,6 +22,29 @@ Resource-level scalar settings are nullable:
 A Community default is a default, not a mandatory floor or ceiling. A child
 resource may currently loosen or tighten it explicitly.
 
+**The settings stored now apply, also to a caller already inside**
+([issue #1625](decisions/1625-settings-reach-callers-inside.md)). A `Board`, `FileArea` or
+`Channel` held by a screen is a snapshot. Every write re-reads the resource by
+its permanent identifier in the transaction that stores it, and every page load
+re-reads it too, so a gate raised or moderation switched on in the meantime
+governs the next post or upload, one already being written or transferred
+included.
+
+- **Entry lost.** A caller who no longer meets the entry rules is put out at
+  once, whatever they are doing there, and returned to the list with the
+  reason. Unfinished text is kept as a draft. The entry rules are the read
+  level (or a read grant) and the age requirement for a board or file area;
+  the level, age, verified name and membership for a channel. Closing,
+  deleting or hiding the resource counts as well. This follows whatever took
+  the entry away: the resource's or its Community's settings, a revoked grant,
+  a revoked or changed verification.
+- **Only writing lost.** A caller who still may read stays as a reader. The
+  write is refused as an ordinary refusal and its text kept.
+- **Changes from outside the node.** The standalone admin CLI and the Link
+  cannot reach a session. Their changes take effect at the caller's next
+  action: the next key on a board or in a file area, the next line in a
+  channel.
+
 ### 5.2 Moderator authority
 
 Boards and file areas distinguish read and write access. Channels use a join/
@@ -51,7 +74,7 @@ level is 255, such as an announcements board, without making the helper a
 SysOp. A grant never lets anyone past a gate on a resource it does not cover.
 
 Anyone holding an approve grant is told so: the main menu shows a
-`Moderation (n)` entry with the number of posts and uploads waiting in their
+`Approvals (n)` entry with the number of posts and uploads waiting in their
 scope, and it leads to one queue across every resource the grant covers, not
 a visit to each board. A SysOp can grant moderation of every local board,
 file area and channel as one action, written as the three local-blanket grants
@@ -66,6 +89,20 @@ linked resource, but:
 - initiation grants no power to appoint further blanket moderators or alter
   unrelated resources.
 
+A moderation or management action applies only to the item the person had on
+screen (issue #1626). When that post, file, board, file area, channel or
+letter was deleted meanwhile, the action is refused, also when a newer item
+has taken its row number: items are matched on their permanent identifier.
+A grant is stored only on something that exists at that moment.
+
+What someone placed on others outlives their account (issue #1642). When a
+SysOp's or moderator's account is deleted, the login blocks, channel bans and
+mutes, channel memberships and moderator grants they placed stay in force, and
+the console names them as "kim (deleted)", by the name held at the deletion.
+Only the invitations they sent go, since an invitation is a personal offer
+nobody has taken up yet. Deleting the account they were placed *on* removes
+them.
+
 Every moderation action is audited. Moderator changes to immutable Link content
 must be represented as new authorized events, never silent mutation.
 
@@ -79,14 +116,15 @@ visible. Local maintenance follows:
 with a grace period between expiration and deletion. Local pruning never
 becomes a network-wide deletion instruction.
 
-A revision ages from the later of its own `created_at` and its post's first
-revision's (issue #793). This applies to every revision: edits, withdrawals and
+A revision ages from the latest `created_at` among its own and those of the
+revisions it follows, held ones included (issues #793, #1631). If the first one can't be read, none
+of the post's revisions expires. This applies to every revision: edits, withdrawals and
 moderator edits.
 - **Why not its own alone:** a revision carried over the Link is stamped by its
   author's clock, display metadata that may run far behind (§7.2). Aged by its
   own stamp, an edit from a node with a badly wrong clock expired on arrival,
   and the post fell back to the revision before it. For a withdrawal, that
-  re-showed the withdrawn text. Now an edit can never expire before its post.
+  re-showed the withdrawn text. Now a revision can never expire before one it follows.
 - **A genuine later edit still keeps a post alive,** as before: its own stamp
   is the later one.
 - **If the first revision was also stamped by the bad clock,** the post and its
@@ -214,6 +252,22 @@ Channel visibility and join policy are separate:
 - open to otherwise eligible users or members-only.
 
 `hidden + open` is permitted but is obscurity, not access control.
+
+A members-only channel admits those on its member list, those holding an open
+invitation (entering accepts it and puts them on the list), and whoever may
+manage its members: a SysOp, or a moderator holding that right (issue #1629,
+`chat.membership.may_enter_without_invitation`). Being let in by that right
+puts nobody on the list. Its other gates apply to a moderator as to anyone,
+and their entry is announced like every other, so the people inside know a
+SysOp is there. Rejected: keeping SysOps out until they add themselves, which
+left a new members-only channel with nobody who could enter it or add anyone,
+and letting them in unseen.
+
+The list and the open invitations are on the channel's console screen
+(`[E]ntry list`), where a SysOp adds people, takes them off the list and
+withdraws invitations; someone taken off it is put out at once, as with
+`/revokeaccess`. The list opens by itself, saying why, when a channel becomes
+members-only with nobody on it.
 
 Local invitations may be immediate for online users and retained with expiry
 for offline users. Membership persists until revoked unless a channel defines
@@ -343,6 +397,21 @@ echo extends that scope to the echo: with `verified_and_displayed` its posts go
 out under their authors' verified real names, and nothing else the author
 writes does (§6.8, issue #1443).
 
+A record shows what it was written under. A board post, an uploaded file or a
+chat line written in a resource that displays verified names (its effective
+requirement, the Community cascade included) stores the author's primary name
+-- display name, else username -- and their attested real name, if any, at
+that moment. A later verification, replacement or revocation, a rename and a
+display-name change never alter it, so a post written before its author was
+verified never gains the unit, and one written after keeps it. Every revision
+of a post (an edit, a withdrawal, a moderator's edit, a tombstone) carries its
+root's values. Whether the unit is shown is still decided when the record is
+read: a resource that stops displaying names shows the plain label, and a
+record written before the resource displayed them shows its plain label. A chat
+line freezes only the attested name; its alias stays current presentation. The
+stored copy is written by this node from an attestation and never received or
+typed, and the unit is made from it by the same trusted renderer (issue #1453).
+
 Remote propagation of attestations requires:
 
 - the subject’s explicit opt-in;
@@ -460,7 +529,9 @@ configuration, notes, and override reasons remain SysOp-only.
 Remote real-name rendering uses the same trusted `(=...=)` unit as local
 attestations and only within a resource requiring
 `verified_and_displayed`; accepting a remote attestation never exposes that
-value in unrelated screens.
+value in unrelated screens. A carried post keeps the name of the remote
+attestation accepted when this node stored it, as a local post keeps its
+author's (issue #1453).
 
 A carrying node may always apply its own local attestations to its own users
 when enforcing a carried resource’s local age/name policy.

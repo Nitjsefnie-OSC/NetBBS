@@ -18,7 +18,8 @@ from netbbs.auth.users import User
 from netbbs.boards.content_id import compute_content_id
 from netbbs.boards.polls import forget_orphaned_polls_without_commit
 from netbbs.file_refs import forget_orphaned_post_refs_without_commit
-from netbbs.moderation.log import record_action
+from netbbs.moderation.log import record_action, record_action_without_commit
+from netbbs.row_identity import still_exists
 from netbbs.storage.database import Database
 from netbbs.age_requirement import UNCHANGED, check_age_requirement, row_age_requirement, store_age_requirement
 from netbbs.timeutil import utc_now_iso
@@ -268,6 +269,16 @@ def get_board_by_id(db: Database, board_id: int) -> Board:
     return _row_to_board(row)
 
 
+def current_board(db: Database, board: Board) -> Board | None:
+    """`board` as it is stored now, or `None` once it is gone (issue #1625).
+    A `Board` is a snapshot a caller's screen may hold for hours, so every
+    write and every page load goes by this one. Looked up by `board_id`,
+    which is never reused; the row id is, by a later board. A hidden board
+    is returned: the writes say why they refuse it."""
+    row = db.connection.execute("SELECT * FROM boards WHERE board_id = ?", (board.board_id,)).fetchone()
+    return None if row is None else _row_to_board(row)
+
+
 def get_board_by_name(db: Database, name: str) -> Board:
     # Issue #683: a hidden (excluded) carried board is invisible here and in
     # `list_boards`, which every caller-facing and admin listing goes through.
@@ -317,9 +328,8 @@ def list_boards(db: Database, *, order_by: str = "sysop") -> list[Board]:
     state -- this function has no sweep of its own to run (a listing
     function silently mutating rows as a side effect would be a
     surprising, easy-to-miss write path), so effective expiry is instead
-    computed inline: `<the later of the revision's and its post's original
-    created_at, as a julianday> >= julianday(now) - max_post_age_days`
-    (issue #793) is the same "not yet past its age limit" test the
+    computed inline: `<the revision's age> >= julianday(now) -
+    max_post_age_days` (`aged_revisions_sql`) is the same "not yet past its age limit" test the
     sweep itself applies, just expressed as a read-only predicate rather
     than a write. Deliberately excludes the grace period
     (`netbbs.config.get_expiry_grace_period_days`) -- that only governs
@@ -356,18 +366,18 @@ def list_boards(db: Database, *, order_by: str = "sysop") -> list[Board]:
     elif order_by == "volume":
         now = utc_now_iso()
         rows = db.connection.execute(
-            """
+            f"""
             SELECT b.*, COUNT(p.id) AS post_count
             FROM boards b
             LEFT JOIN posts p ON p.board_id = b.id AND p.post_id = p.root_post_id
                 AND EXISTS (
-                    SELECT 1 FROM posts v
-                    WHERE v.root_post_id = p.root_post_id AND v.board_id = p.board_id
-                          AND v.status = 'approved'
+                    SELECT 1
+                    FROM {aged_revisions_sql("root_post_id = p.root_post_id AND +board_id = p.board_id")} v
+                    WHERE v.status = 'approved'
                           AND (
                                 v.exempt_from_expiry = 1
                                 OR b.max_post_age_days IS NULL
-                                OR MAX(julianday(v.created_at), julianday(COALESCE((SELECT origin.created_at FROM posts origin WHERE origin.post_id = v.root_post_id), v.created_at))) >= julianday(?) - b.max_post_age_days
+                                OR COALESCE(v.age >= julianday(?) - b.max_post_age_days, 1)
                           )
                 )
             GROUP BY b.id
@@ -378,7 +388,7 @@ def list_boards(db: Database, *, order_by: str = "sysop") -> list[Board]:
     else:  # "activity"
         now = utc_now_iso()
         rows = db.connection.execute(
-            """
+            f"""
             SELECT b.*, COALESCE(MAX(p.created_at), b.created_at) AS last_activity
             FROM boards b
             LEFT JOIN posts p ON p.board_id = b.id
@@ -386,7 +396,12 @@ def list_boards(db: Database, *, order_by: str = "sysop") -> list[Board]:
                 AND (
                       p.exempt_from_expiry = 1
                       OR b.max_post_age_days IS NULL
-                      OR MAX(julianday(p.created_at), julianday(COALESCE((SELECT origin.created_at FROM posts origin WHERE origin.post_id = p.root_post_id), p.created_at))) >= julianday(?) - b.max_post_age_days
+                      OR p.id IN (
+                          SELECT v.id FROM {aged_revisions_sql(
+                              "board_id IN (SELECT id FROM boards WHERE max_post_age_days IS NOT NULL)")} v
+                          JOIN boards limited ON limited.id = v.board_id
+                          WHERE COALESCE(v.age >= julianday(?) - limited.max_post_age_days, 1)
+                      )
                 )
             GROUP BY b.id
             ORDER BY b.pinned DESC, last_activity DESC
@@ -395,6 +410,38 @@ def list_boards(db: Database, *, order_by: str = "sysop") -> list[Board]:
         ).fetchall()
 
     return [_row_to_board(row) for row in rows if row["link_hidden_at"] is None]
+
+
+def aged_revisions_sql(where: str) -> str:
+    """The `posts` rows matching `where`, as a subquery that adds `age`: the
+    julian day a revision ages from. It is the latest date among its own and
+    those of the revisions it follows (issue #793), held ones included, so it
+    never expires before one of them and brings that text back. `where` must
+    take all revisions of a post or none. Most posts have none, so only edited
+    ones are read in order.
+
+    `julianday` compares instants, so a row stored with an offset before issue
+    #1631 expires on time too. The age is null when the post's first date can't
+    be read, and then none of its revisions expires: a caller's
+    `COALESCE(age >= ..., 1)` says so."""
+    columns = "id, root_post_id, board_id, status, exempt_from_expiry"
+    return f"""(
+        SELECT {columns}, julianday(created_at) AS age FROM posts
+        WHERE {where} AND post_id = root_post_id
+        UNION ALL
+        SELECT {columns}, CASE WHEN first_age IS NOT NULL THEN latest_age END
+        FROM (
+            SELECT {columns}, post_id,
+                   MAX(CASE WHEN post_id = root_post_id THEN julianday(created_at) END)
+                       OVER (PARTITION BY root_post_id) AS first_age,
+                   MAX(julianday(created_at)) OVER (PARTITION BY root_post_id ORDER BY id) AS latest_age
+            FROM posts
+            WHERE {where} AND root_post_id IN (
+                SELECT root_post_id FROM posts WHERE {where} AND post_id != root_post_id
+            )
+        )
+        WHERE post_id != root_post_id
+    )"""
 
 
 def update_board(
@@ -434,7 +481,7 @@ def update_board(
         check_age_requirement(age_requirement, BoardError)
     _check_max_post_age(max_post_age_days)
     try:
-        db.connection.execute(
+        updated_rows = db.connection.execute(
             """
             UPDATE boards
             SET name = ?, description = ?, min_read_level = ?, min_write_level = ?,
@@ -444,14 +491,19 @@ def update_board(
                 -- a Link Community's membership list never moves it again.
                 community_placed_locally = CASE WHEN community_id IS ? THEN community_placed_locally ELSE 1 END,
                 community_id = ?, allow_color = ?
-            WHERE id = ?
+            -- By `board_id` too: a number may since belong to a newer board.
+            WHERE id = ? AND board_id = ?
             """,
             (
                 name, description, min_read_level, min_write_level,
                 category_id, int(pinned), int(moderated), max_post_age_days,
                 min_age, name_requirement, community_id, community_id, int(allow_color), board.id,
+                board.board_id,
             ),
-        )
+        ).rowcount
+        if not updated_rows:
+            db.connection.rollback()
+            raise BoardError(f"message board {board.name!r} no longer exists")
         if age_requirement is not UNCHANGED:
             store_age_requirement(db, "boards", board.id, age_requirement)
         db.connection.commit()
@@ -489,8 +541,8 @@ def move_board(db: Database, board: Board, offset: int, *, moved_by: User) -> bo
     last down."""
     siblings = board_siblings(db, board)
     ids = [b.id for b in siblings]
-    if board.id not in ids:
-        raise BoardError(f"no such board: {board.name!r}")
+    if board.id not in ids or not still_exists(db, "board", board):
+        raise BoardError(f"message board {board.name!r} no longer exists")
     index = ids.index(board.id)
     target = index + offset
     if offset not in (-1, 1) or not 0 <= target < len(ids):
@@ -521,27 +573,29 @@ def delete_board(db: Database, board: Board, *, deleted_by: User) -> None:
     the referencing column's actual declared behavior). Handled here at
     the application level instead, the same way `moderator_grants`
     cleanup already has to be (it has no FK at all, being polymorphic)
-    -- explicit deletes, in the correct order, inside one transaction.
-    Logged before deleting, not after, matching `delete_user`'s own
-    "log first" reasoning.
+    -- explicit deletes, in the correct order, inside one transaction
+    with the audit entry. Raises `BoardError` if `board` is already gone,
+    whether or not a newer board has taken its number.
     """
-    record_action(
-        db, actor=deleted_by, action="delete_board", object_type="board", object_id=board.id,
-        detail=f"deleted board {board.name!r} (id {board.id})",
-    )
-    db.connection.execute("DELETE FROM posts WHERE board_id = ?", (board.id,))
-    forget_orphaned_post_refs_without_commit(db)
-    forget_orphaned_polls_without_commit(db)
-    db.connection.execute(
-        "DELETE FROM moderator_grants WHERE object_type = 'board' AND object_id = ?", (board.id,)
-    )
-    db.connection.execute(
-        "DELETE FROM user_read_cursors WHERE object_type = 'board' AND object_id = ?", (board.id,)
-    )
-    db.connection.execute(
-        "DELETE FROM user_follows WHERE object_type = 'board' AND object_id = ?", (board.id,)
-    )
-    db.connection.execute("DELETE FROM boards WHERE id = ?", (board.id,))
+    db.connection.execute("BEGIN IMMEDIATE")
+    try:
+        if not still_exists(db, "board", board):
+            raise BoardError(f"message board {board.name!r} no longer exists")
+        record_action_without_commit(
+            db, actor=deleted_by, action="delete_board", object_type="board", object_id=board.id,
+            detail=f"deleted board {board.name!r} (id {board.id})",
+        )
+        db.connection.execute("DELETE FROM posts WHERE board_id = ?", (board.id,))
+        forget_orphaned_post_refs_without_commit(db)
+        forget_orphaned_polls_without_commit(db)
+        for scoped in ("moderator_grants", "user_read_cursors", "user_follows"):
+            db.connection.execute(
+                f"DELETE FROM {scoped} WHERE object_type = 'board' AND object_id = ?", (board.id,)
+            )
+        db.connection.execute("DELETE FROM boards WHERE id = ?", (board.id,))
+    except BaseException:
+        db.connection.rollback()
+        raise
     db.connection.commit()
 
 

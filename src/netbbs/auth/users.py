@@ -95,7 +95,14 @@ BOT_LABEL_SUFFIX = ".bot"
 # enforces no minimum at all) -- a SysOp vetting each account by hand is
 # a different trust boundary than anyone on the network choosing their
 # own password, so the extra floor only applies to the self-service path.
+# The first SysOp chooses their own too, so it applies there as well
+# (issue #1640). It is checked only when a password is chosen: a shorter one
+# from before keeps working.
 MIN_REGISTRATION_PASSWORD_LENGTH = 8
+PASSWORD_TOO_SHORT = f"Password must be at least {MIN_REGISTRATION_PASSWORD_LENGTH} characters."
+# How often signup asks again for a password that was too short or typed
+# differently the second time. The user name is kept meanwhile.
+REGISTRATION_PASSWORD_TRIES = 5
 
 
 class AuthError(Exception):
@@ -1900,6 +1907,16 @@ def decline_pending_user(db: Database, target: User, *, declined_by: User) -> No
     delete_user(db, target, deleted_by=declined_by, declining=True)
 
 
+def acting_person_label(db: Database, user_id: int | None, kept_name: str | None) -> str:
+    """Who placed a block, ban, mute, membership or grant, as a screen names
+    them: the account's present name, or the name it had when it was
+    deleted (issue #1642)."""
+    user = get_user_by_id(db, user_id) if user_id is not None else None
+    if user is not None:
+        return user.username
+    return f"{kept_name} (deleted)" if kept_name else "(deleted account)"
+
+
 def delete_user(db: Database, target: User, *, deleted_by: User, declining: bool = False) -> None:
     """
     Permanently remove `target`'s account, refusing to delete the last
@@ -1913,11 +1930,13 @@ def delete_user(db: Database, target: User, *, deleted_by: User, declining: bool
     immediately before deletion (`name_visible_fallback`, issue #111) --
     deleting the account must never silently reveal a name a user had
     already chosen to hide; moderator grants, channel
-    membership/invitations, preferences, and blocklist entries tied to
-    the account are cascade-removed; audit-log rows are preserved with
-    their actor/target references set to NULL (see the migration that
-    adds these ON DELETE behaviors for the full table-by-table
-    reasoning) -- all as a single atomic DELETE.
+    membership/invitations and preferences the account held, a block on
+    it, and the invitations it sent are cascade-removed; audit-log rows
+    are preserved with their actor/target references set to NULL (see
+    the migration that adds these ON DELETE behaviors for the full
+    table-by-table reasoning) -- all as a single atomic DELETE. The
+    blocks, channel bans and mutes, memberships and moderator grants it
+    *placed* on others stay in force, and keep its name (issue #1642).
 
     See `set_user_level`'s docstring (GitHub issue #49) for why this
     re-fetches `current` and does the count-check/log/delete inside one

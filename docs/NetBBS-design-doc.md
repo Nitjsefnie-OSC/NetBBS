@@ -26,6 +26,9 @@ reading this design reference first.
 
 ## Current status
 
+- **Feature freeze since v7.40.0 (2026-10-24).** NetBBS is feature complete
+  for now; until NetBBS Link opens publicly (#1384), work is fixes, usability,
+  reliability, documentation and Link readiness (#131, #83).
 - Phases 1 and 2 are complete as working standalone BBS software.
 - The post-Phase-2 local additions—Communities, identity attestation,
   asynchronous personal mail, and self-update foundations—are substantially
@@ -41,11 +44,11 @@ reading this design reference first.
   private messages, cross-node `/dm` direct chats (issue #1368), and
   one-/two-relay paths. Simultaneous background channel memberships are not
   implemented.
-- Phase 7 has native, DOSBox-X, VM (qemu) and remote door adapters, three bundled games,
+- Phase 7 has native, DOSBox-X, VM (qemu) and remote door adapters, four bundled games,
   companion services, and door API 4 with optional outbound board posting and
   chat lines. Compatibility is bounded to the documented host/game profiles.
-- Phase 6 has Link Communities (#1310). Delegated Link moderation is decided
-  (§16, #1357) but not built; the rest of Phase 6 and the remaining deferred
+- Phase 6 has Link Communities (#1310) and delegated Link moderation (§16,
+  #1357, built in #1359). The rest of Phase 6 (§15) and the remaining deferred
   protocol features are future work, and current issues track their scope.
 
 Implementation status belongs beside the relevant design rule in its area file and must be
@@ -101,6 +104,8 @@ The decisions log (§16) keeps one file per decision under [`docs/design/decisio
   - [6.7 Self-update](design/06-local-domains.md#67-self-update)
   - [6.8 FidoNet-technology networks (issue #166)](design/06-local-domains.md#68-fidonet-technology-networks-issue-166)
   - [6.9 The oneliner wall (issue #1391)](design/06-local-domains.md#69-the-oneliner-wall-issue-1391)
+  - [6.10 QWK offline mail (issue #1389)](design/06-local-domains.md#610-qwk-offline-mail-issue-1389)
+  - [6.11 QWKnet (issues #1481 and #1482)](design/06-local-domains.md#611-qwknet-issues-1481-and-1482)
 - [7. NetBBS Link: identity, events, and compatibility](design/07-link-identity-and-events.md)
   - [7.1 Phase-3 safety boundary](design/07-link-identity-and-events.md#71-phase-3-safety-boundary)
   - [7.2 Canonical event envelope](design/07-link-identity-and-events.md#72-canonical-event-envelope)

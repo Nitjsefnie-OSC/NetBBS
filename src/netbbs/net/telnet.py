@@ -56,9 +56,12 @@ from netbbs.net.session import (
     wait_until_drained,
 )
 from netbbs.net.terminal_detect import (
+    ANSWERBACK_REQUEST,
+    QUADRANTLESS_ANSWERBACKS,
     classify_terminal_types,
     clean_terminal_type,
     describe_detection,
+    take_answerback,
     terminal_shows_sixteen_colors,
     terminal_supports_truecolor,
     terminal_wraps_immediately,
@@ -118,6 +121,15 @@ _MAX_TERMINAL_TYPES = 3
 # wait early instead of growing the buffer (review on #942).
 _MAX_EARLY_INPUT = 1024
 
+# How long to read on when the early input ends with the first bytes of a
+# known answerback (issue #1560): the rest is in the same reply.
+_ANSWERBACK_TAIL_SECONDS = 0.25
+
+
+def _ends_inside_answerback(data: bytes) -> bool:
+    """Whether `data` ends with a proper prefix of a known answerback."""
+    return any(data.endswith(known[:n]) for known in QUADRANTLESS_ANSWERBACKS for n in range(1, len(known)))
+
 
 class TelnetSession(Session):
     transport_name = "telnet"
@@ -143,9 +155,6 @@ class TelnetSession(Session):
         # Keystrokes that arrived while the first screen waited for TTYPE:
         # real caller input, served before anything read later.
         self._early_input: deque[int] = deque()
-        # Where `read_byte_with_timeout` is inside a Telnet command, so that
-        # none of its bytes count as caller input (issue #762).
-        self._peek_command: str | None = None
         self._close_timeout_seconds = close_timeout_seconds
         # Conservative defaults (also the Session base class defaults);
         # updated in place by _handle_subnegotiation if/when the client
@@ -236,6 +245,11 @@ class TelnetSession(Session):
         # Last, so every earlier byte sequence stays where tests expect it.
         self._writer.write(bytes([IAC, DO, TTYPE]))
         self._ttype_state = "requested"
+        # Issue #1560: after the TTYPE request, so a client answers it
+        # first and the answerback arrives ahead of the terminal type
+        # itself, which takes a second round trip. The wait below collects
+        # it with the early input, and nothing waits for it on its own.
+        self._writer.write(ANSWERBACK_REQUEST)
         try:
             await self._writer.drain()
         except CLIENT_DISCONNECT_ERRORS as exc:
@@ -275,6 +289,7 @@ class TelnetSession(Session):
                 if len(self._early_input) >= _MAX_EARLY_INPUT:
                     break
         self._ttype_state = "done"
+        await self._finish_answerback()
         charset, certain = classify_terminal_types(self.terminal_types)
         self.output_charset = self.detected_charset = charset if charset is not None else ASCII
         self.charset_certain = certain
@@ -285,7 +300,36 @@ class TelnetSession(Session):
         _logger.info(describe_detection(
             "telnet", self.peer_address, names=self.terminal_types, outcome=outcome,
             charset=self.output_charset, certain=certain, sixteen_colors=self.sixteen_colors,
+            answerback=self.answerback,
         ))
+
+    async def _finish_answerback(self) -> None:
+        """Take a known answerback out of the early input (issue #1560).
+        It is usually all there: it was sent a round trip before the
+        terminal type. A wait that ended early, or a packet split inside
+        the answerback, can leave only its first bytes read, so while the
+        input ends with the start of one, read on for a moment."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _ANSWERBACK_TAIL_SECONDS
+        while len(self._early_input) < _MAX_EARLY_INPUT and _ends_inside_answerback(bytes(self._early_input)):
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                break
+            try:
+                first = await asyncio.wait_for(self._read_raw_byte(), timeout=remaining)
+            except asyncio.TimeoutError:
+                break
+            try:
+                value = await asyncio.wait_for(self._interpret_byte(first), timeout=_SUBNEGOTIATION_TIMEOUT)
+            except asyncio.TimeoutError as exc:
+                raise SessionClosedError("Telnet command timed out during negotiation") from exc
+            if value is not None:
+                self._early_input.append(value)
+        answerback, rest = take_answerback(bytes(self._early_input))
+        if answerback is not None:
+            self._early_input = deque(rest)
+            self.answerback = answerback
+            self.detected_quadrants = self.quadrant_blocks = False
 
     def _apply_terminal_colors(self) -> None:
         """16 colours for a classic BBS terminal, and for one that named
@@ -463,6 +507,9 @@ class TelnetSession(Session):
     def arm_word_guard(self) -> None:
         char_input.arm_word_guard(self)
 
+    def arm_enter_guard(self, *, tail_only: bool = False) -> None:
+        char_input.arm_enter_guard(self, tail_only=tail_only)
+
     async def close(self) -> None:
         if not self._writer.is_closing():
             self._writer.close()
@@ -535,62 +582,40 @@ class TelnetSession(Session):
 
     async def _receive_byte_with_timeout(self, timeout: float) -> int | None:
         """
-        Peek a single raw byte within `timeout` seconds, or `None` if
+        Peek a single data byte within `timeout` seconds, or `None` if
         nothing arrives or the connection closes — used by
         `netbbs.net.char_input` for bounded lookahead (the LF half of a
-        CRLF pair; the rest of an escape sequence). Deliberately doesn't
-        go through the IAC/negotiation interpretation `read_byte` does —
-        this is a narrow, bounded peek, not a full protocol read; a
-        pre-existing limitation carried over unchanged from before this
-        module's character-mode logic moved to `char_input`.
+        CRLF pair; the rest of an escape sequence) and timed waits.
+
+        A Telnet command met here is interpreted as `read_byte` does, and
+        the peek goes on waiting for data until its time is up. Before issue
+        #1575 it returned the command's raw bytes, so a
+        NAWS that landed in a peek reached the caller's input as data and
+        its size was never taken; a door then opened at the old size.
         """
         if self._early_input:
             return self._early_input.popleft()
-        try:
-            peek = await asyncio.wait_for(self._reader.read(1), timeout=timeout)
-        except (asyncio.TimeoutError, *CLIENT_DISCONNECT_ERRORS):
-            return None
-        if not peek:
-            return None
-        self._note_peeked_input(peek[0])
-        return peek[0]
-
-    def _note_peeked_input(self, byte: int) -> None:
-        """Stamp idle time for a byte the raw peek above returned, unless
-        it belongs to a Telnet command (issue #762). The peek does not parse
-        negotiation, so this follows just enough of it: IAC and the command
-        byte after it, the option byte after WILL/WONT/DO/DONT, and
-        everything from IAC SB to IAC SE. Keepalive traffic must not make an
-        idle caller look active."""
-        state = self._peek_command
-        if state == "subnegotiation":
-            # Only IAC SE ends it: a payload byte may be 0xF0 itself (a
-            # NAWS width of 240), and IAC IAC is an escaped payload 0xFF.
-            if byte == IAC:
-                self._peek_command = "subnegotiation-iac"
-            return
-        if state == "subnegotiation-iac":
-            self._peek_command = None if byte == SE else "subnegotiation"
-            return
-        if state == "iac":
-            if byte == IAC:
-                # An escaped 0xFF is real data.
-                self._peek_command = None
-                self.note_input()
-            elif byte in (WILL, WONT, DO, DONT):
-                self._peek_command = "option"
-            elif byte == SB:
-                self._peek_command = "subnegotiation"
-            else:
-                self._peek_command = None
-            return
-        if state == "option":
-            self._peek_command = None
-            return
-        if byte == IAC:
-            self._peek_command = "iac"
-            return
-        self.note_input()
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while True:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return None
+            try:
+                peek = await asyncio.wait_for(self._reader.read(1), timeout=remaining)
+            except (asyncio.TimeoutError, *CLIENT_DISCONNECT_ERRORS):
+                return None
+            if not peek:
+                return None
+            # The rest of a command is bounded as during negotiation: a
+            # client that sends IAC and then nothing must not hold a timed
+            # wait open forever.
+            try:
+                value = await asyncio.wait_for(self._interpret_byte(peek[0]), timeout=_SUBNEGOTIATION_TIMEOUT)
+            except asyncio.TimeoutError as exc:
+                raise SessionClosedError("Telnet command timed out") from exc
+            if value is not None:
+                return value
 
     async def _handle_subnegotiation(self) -> None:
         """

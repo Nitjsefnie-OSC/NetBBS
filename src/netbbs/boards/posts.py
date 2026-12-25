@@ -24,7 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from netbbs.auth.users import SYSOP_LEVEL, StaffPermission, User
-from netbbs.boards.boards import Board
+from netbbs.boards.boards import Board, aged_revisions_sql, current_board
 from netbbs.boards.content_id import compute_content_id
 from netbbs.boards.limits import MAX_BODY_BYTES, MAX_SUBJECT_BYTES
 from netbbs.boards.moderation_notices import record_moderation_outcome
@@ -49,6 +49,7 @@ from netbbs.file_refs import (
 from netbbs.link.enforcement import envelope_content_visible, link_content_visible
 from netbbs.moderation import BoardPermission, has_permission, record_action
 from netbbs.permissions import require_level
+from netbbs.row_identity import still_exists
 from netbbs.search import reindex_post
 from netbbs.storage.database import Database
 from netbbs.timeutil import utc_now_iso
@@ -56,6 +57,16 @@ from netbbs.timeutil import utc_now_iso
 
 class PostError(Exception):
     """Raised for post creation/lookup/moderation failures."""
+
+
+class BoardGoneError(PostError):
+    """The board a caller holds was deleted while they were on it. Its row
+    number may already belong to a newer board (`netbbs.row_identity`)."""
+
+
+def _require_board_exists(db: Database, board: Board) -> None:
+    if not still_exists(db, "board", board):
+        raise BoardGoneError("this message board no longer exists")
 
 
 # Re-exported from netbbs.boards.limits (issue #79) so existing callers/
@@ -125,6 +136,16 @@ class Post:
     # from get_post/list_pending_posts, which return exact, unresolved
     # rows and have no concept of "is there a newer version of this."
     is_edited: bool = False
+    # What the post was shown under when it was written on a board that
+    # displays verified names (design doc §5.5, issue #1453): the primary
+    # name -- display name or username, or a carried post's
+    # `user@<fingerprint>` label -- and the attested real name, if the author had one then. `author_shown_name`
+    # is `None` for a post written where names were not displayed, which
+    # shows its plain `author_label` even if the board displays them now.
+    # Every revision of a post carries its root's values: an edit never
+    # changes who the post is shown as by (`frozen_author_of`).
+    author_shown_name: str | None = None
+    author_verified_name: str | None = None
 
 
 def create_post(
@@ -179,16 +200,21 @@ def create_post(
     `board_closure`) -- a closed board accepts no further posts of any
     kind, replies included.
     """
-    require_write_gate(db, author, board)
-    _refuse_new_post(db, board, subject, body, layout=layout)
-    _refuse_unsendable_author(db, board, author, subject, body, parent_post_id=parent_post_id)
     files = list(files or [])
-    problem = sender_ref_problem(db, author, files, noun="post", verb="publish") if files else None
-    if problem is not None:
-        raise PostError(problem)
-    if poll is not None:
-        _check_poll(db, board, poll, parent_post_id=parent_post_id)
+    # One transaction from the check to the row (issue #1625): the board is
+    # the one stored now, not the one the author opened, so a gate raised or
+    # moderation switched on while they wrote applies to this post.
+    db.connection.execute("BEGIN IMMEDIATE")
     try:
+        board = _stored_board(db, board)
+        _require_may_post(db, board, author)
+        _refuse_new_post(db, board, subject, body, layout=layout)
+        _refuse_unsendable_author(db, board, author, subject, body, parent_post_id=parent_post_id)
+        problem = sender_ref_problem(db, author, files, noun="post", verb="publish") if files else None
+        if problem is not None:
+            raise PostError(problem)
+        if poll is not None:
+            _check_poll(db, board, poll, parent_post_id=parent_post_id)
         post_id = _insert_new_post_without_commit(
             db, board, author, subject, body,
             parent_post_id=parent_post_id, layout=layout, files=files, created_at=utc_now_iso(),
@@ -200,20 +226,49 @@ def create_post(
         raise PostError(
             "could not create post — identical content posted twice in the same instant?"
         ) from exc
+    except BaseException:
+        db.connection.rollback()
+        raise
 
     reindex_post(db, board.id, post_id)  # a fresh post is its own root
     return get_post(db, post_id)
 
 
+def _stored_board(db: Database, board: Board) -> Board:
+    """`board` as stored now (`boards.current_board`), for a write or a page
+    load to go by."""
+    current = current_board(db, board)
+    if current is None:
+        raise BoardGoneError(f"board {board.name!r} no longer exists")
+    return current
+
+
+def _require_may_post(db: Database, board: Board, author: User) -> None:
+    """The gates on writing to `board` (design doc §5.1): its write level,
+    or a write grant, raising `InsufficientLevelError`; then its age and
+    verified-name requirements, raising `PostError`."""
+    from netbbs.attestation import meets_name_requirement
+    from netbbs.communities import get_effective_name_requirement
+
+    require_write_gate(db, author, board)
+    if resource_age_gate(db, author, board) != "pass":
+        raise PostError("this message board has an age requirement you do not meet")
+    if not meets_name_requirement(db, author, get_effective_name_requirement(db, board)):
+        raise PostError("this message board needs a verified name")
+
+
 def _check_poll(db: Database, board: Board, poll: PollSpec, *, parent_post_id: str | None) -> None:
     """Refuse a poll `create_post` cannot write: on a reply, on a board
-    gated to an FTN network, or one `validate_poll_spec` refuses."""
+    gated to an FTN or QWKnet network, or one `validate_poll_spec` refuses."""
     from netbbs.ftn.networks import is_board_ftn
+    from netbbs.qwknet.networks import is_board_qwknet
 
     if parent_post_id is not None:
         raise PollError("a reply cannot be a poll")
     if is_board_ftn(db, board):
         raise PollError("polls are not offered on a board gated to an FTN network, which cannot carry them")
+    if is_board_qwknet(db, board):
+        raise PollError("polls are not offered on a board gated to a QWKnet network, which does not carry them")
     validate_poll_spec(poll)
 
 
@@ -233,9 +288,10 @@ def _refuse_unsendable_author(
 
 def _refuse_new_post(db: Database, board: Board, subject: str, body: str, *, layout: str) -> None:
     """The checks a new post meets on `board` besides its author's write
-    gate, raising `PostError`: the length limits, a closed or hidden board,
-    and a layout this module knows."""
+    gate, raising `PostError`: the length limits, a deleted, closed or hidden
+    board, and a layout this module knows."""
     _check_content_length(subject, body)
+    _require_board_exists(db, board)
     closed_row = db.connection.execute(
         "SELECT * FROM boards WHERE id = ?", (board.id,)
     ).fetchone()
@@ -263,9 +319,14 @@ def _insert_new_post_without_commit(
     crosspost_group: str | None = None,
     poll: PollSpec | None = None,
 ) -> str:
-    """Write one new post of `author` on `board`, with its file rows, in the
-    caller's open transaction, and return its `post_id`. Checked by the
-    caller first (`_refuse_new_post`)."""
+    """Write one new post of `author` on `board`, with its file rows, and
+    return its `post_id`. The transaction is the caller's to end; it is begun
+    here if none is open. Checked by the caller first (`_refuse_new_post`)."""
+    if not db.connection.in_transaction:
+        db.connection.execute("BEGIN IMMEDIATE")
+    # Asked again under the write lock: another connection may have deleted
+    # the board since the caller's checks.
+    _require_board_exists(db, board)
     status = "pending" if board.moderated else "approved"
     author_identifier = author.fingerprint or author.username
     post_id = compute_content_id(
@@ -315,10 +376,53 @@ def _insert_new_post_without_commit(
         db.connection.execute("UPDATE posts SET layout = ? WHERE post_id = ?", (layout, post_id))
     if crosspost_group is not None:
         db.connection.execute("UPDATE posts SET crosspost_group = ? WHERE post_id = ?", (crosspost_group, post_id))
+    _freeze_local_author_without_commit(db, board, author, post_id)
     write_post_refs_without_commit(db, post_id, files)
     if poll is not None:
         write_poll_without_commit(db, post_id, poll)
     return post_id
+
+
+def _freeze_local_author_without_commit(db: Database, board: Board, author: User, post_id: str) -> None:
+    """Keep on new post `post_id` what `board` shows `author` as now, when
+    it displays verified names (its own requirement, else its Community's):
+    the primary name and the attested real name, if any (design doc §5.5).
+    Nothing is written on any other board, so the INSERT above stays valid
+    on every schema a post can be created on."""
+    from netbbs.attestation import primary_name_for_resource, verified_name_to_freeze
+    from netbbs.communities import get_effective_name_requirement
+
+    requirement = get_effective_name_requirement(db, board)
+    if requirement != "verified_and_displayed":
+        return
+    set_frozen_author_without_commit(
+        db, post_id, primary_name_for_resource(db, author),
+        verified_name_to_freeze(db, author, name_requirement=requirement),
+    )
+
+
+def set_frozen_author_without_commit(
+    db: Database, post_id: str, shown_name: str | None, verified_name: str | None
+) -> None:
+    """Write the frozen author of posts row `post_id` (`Post.author_shown_name`,
+    `Post.author_verified_name`). A no-op for a post with nothing frozen, so a
+    caller can pass on a root's values unconditionally."""
+    if shown_name is None and verified_name is None:
+        return
+    db.connection.execute(
+        "UPDATE posts SET author_shown_name = ?, author_verified_name = ? WHERE post_id = ?",
+        (shown_name, verified_name, post_id),
+    )
+
+
+def frozen_author_of(row: sqlite3.Row) -> tuple[str | None, str | None]:
+    """A posts row's frozen author, `(shown name, verified name)`, for a new
+    revision of the same post to carry: an edit, a withdrawal or a tombstone
+    is the same post by the same author, and is shown under what the post
+    was first shown under. `(None, None)` on a schema before the columns."""
+    if "author_shown_name" not in row.keys():
+        return None, None
+    return row["author_shown_name"], row["author_verified_name"]
 
 
 # -- one post on several boards (issue #1298) ---------------------------------
@@ -347,6 +451,20 @@ def new_crosspost_group_id() -> str:
     return secrets.token_hex(8)
 
 
+def _crosspost_board(db: Database, board: Board, author: User) -> Board:
+    """`board` as stored now, if `author` may post there."""
+    from netbbs.permissions import InsufficientLevelError
+
+    try:
+        current = _stored_board(db, board)
+        _require_may_post(db, current, author)
+    except InsufficientLevelError:
+        raise CrosspostRefused(board, "you cannot post on this message board") from None
+    except PostError as exc:
+        raise CrosspostRefused(board, str(exc)) from None
+    return current
+
+
 def create_crosspost(
     db: Database,
     boards: list[Board],
@@ -369,8 +487,6 @@ def create_crosspost(
     Each copy is an ordinary post with its own file rows; a moderated board
     holds its copy while the others go up. Returns the copies in `boards`'
     order."""
-    from netbbs.permissions import InsufficientLevelError
-
     if len({board.id for board in boards}) != len(boards) or not boards:
         raise PostError("a cross-post names each board once")
     cap = get_crosspost_board_limit(db)
@@ -382,26 +498,24 @@ def create_crosspost(
     problem = sender_ref_problem(db, author, files, noun="post", verb="publish") if files else None
     if problem is not None:
         raise PostError(problem)
-    for board in boards:
-        try:
-            require_write_gate(db, author, board)
-        except InsufficientLevelError:
-            raise CrosspostRefused(board, "you cannot post on this message board") from None
-        try:
-            _refuse_new_post(db, board, subject, body, layout=layout)
-            _refuse_unsendable_author(db, board, author, subject, body, parent_post_id=None)
-        except PostError as exc:
-            raise CrosspostRefused(board, str(exc)) from None
-        if layout == "art" and not board.allow_color:
-            raise CrosspostRefused(board, "this message board does not show color, so it takes no art posts")
-        reason = refusal_of(board) if refusal_of is not None else None
-        if reason is not None:
-            raise CrosspostRefused(board, reason)
-
     group = new_crosspost_group_id() if len(boards) > 1 else None
-    created_at = utc_now_iso()
     post_ids: list[str] = []
+    db.connection.execute("BEGIN IMMEDIATE")
     try:
+        # As they are stored now, like a post on one board (issue #1625).
+        boards = [_crosspost_board(db, board, author) for board in boards]
+        for board in boards:
+            try:
+                _refuse_new_post(db, board, subject, body, layout=layout)
+                _refuse_unsendable_author(db, board, author, subject, body, parent_post_id=None)
+            except PostError as exc:
+                raise CrosspostRefused(board, str(exc)) from None
+            if layout == "art" and not board.allow_color:
+                raise CrosspostRefused(board, "this message board does not show color, so it takes no art posts")
+            reason = refusal_of(board) if refusal_of is not None else None
+            if reason is not None:
+                raise CrosspostRefused(board, reason)
+        created_at = utc_now_iso()
         for board in boards:
             post_ids.append(_insert_new_post_without_commit(
                 db, board, author, subject, body,
@@ -539,6 +653,7 @@ def create_labelled_post(
     neither.
     """
     _check_content_length(subject, body)
+    _require_board_exists(db, board)
     if parent_post_id is not None and db.connection.execute(
         "SELECT 1 FROM posts WHERE post_id = ? AND board_id = ?", (parent_post_id, board.id)
     ).fetchone() is None:
@@ -553,7 +668,8 @@ def create_labelled_post(
         # it still holds the `Board`; the write is refused here.
         raise PostError(f"board {board.name!r} is no longer available on this node")
 
-    status = "pending" if board.moderated else "approved"
+    # As stored now, not as the caller holds it (issue #1625).
+    status = "pending" if _stored_board(db, board).moderated else "approved"
     created_at = created_at or utc_now_iso()
     post_id = compute_content_id(
         {
@@ -645,6 +761,55 @@ def edit_post(
     necessarily the immediate predecessor being amended if the post has
     already been edited before.
     """
+    db.connection.execute("BEGIN IMMEDIATE")
+    try:
+        # The board as stored now (issue #1625): moderation switched on since
+        # the editor opened holds this edit.
+        board = _stored_board(db, board)
+        new_post_id, changed = _write_edit_without_commit(
+            db, post, board, subject=subject, body=body, edited_by=edited_by, withdrawal=withdrawal,
+            files=files, poll_change=poll_change,
+        )
+        if not changed:
+            db.connection.rollback()
+            return get_post(db, new_post_id)
+        db.connection.commit()
+    except sqlite3.IntegrityError as exc:
+        db.connection.rollback()
+        raise PostError(
+            "could not save edit — identical content already exists for this post?"
+        ) from exc
+    except BaseException:
+        db.connection.rollback()
+        raise
+
+    record_action(
+        db,
+        actor=edited_by,
+        action="withdraw" if withdrawal else "edit",
+        object_type="board",
+        object_id=board.id,
+        target_user_id=post.author_user_id,
+        detail=new_post_id,
+    )
+    reindex_post(db, board.id, post.root_post_id)
+    return get_post(db, new_post_id)
+
+
+def _write_edit_without_commit(
+    db: Database,
+    post: Post,
+    board: Board,
+    *,
+    subject: str,
+    body: str,
+    edited_by: User,
+    withdrawal: bool,
+    files: list[FileRef] | None,
+    poll_change: bool,
+) -> tuple[str, bool]:
+    """`edit_post`'s checks and row, in its open transaction. Returns the
+    `post_id` of the revision now current, and whether this wrote it."""
     _refuse_if_board_hidden(db, post.board_id)
     if post.author_user_id != edited_by.id:
         _require_board_permission(db, post, edited_by, BoardPermission.EDIT)
@@ -689,7 +854,7 @@ def edit_post(
         # though: text that already reads as the placeholder is still not
         # withdrawn until a withdrawal revision says so (Codex review on
         # #789) -- it is what clears the pin and carries the Link flag.
-        return _row_to_post(current)
+        return current["post_id"], False
 
     # A withdrawal (`withdraw_post`) only takes text away, so it is not
     # held for approval: held, the post would keep showing what its author
@@ -713,54 +878,37 @@ def edit_post(
     # column's default, which also keeps an edit working on a schema older
     # than issue #675's migration.
     withdrawn_column, withdrawn_value = (", withdrawn", ", ?") if withdrawal else ("", "")
-    try:
-        db.connection.execute(
-            f"""
-            INSERT INTO posts
-                (post_id, board_id, parent_post_id, author_user_id, author_label,
-                 author_fingerprint, subject, body, created_at, status,
-                 root_post_id, edit_of_post_id{withdrawn_column})
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{withdrawn_value})
-            """,
-            (
-                new_post_id,
-                board.id,
-                post.parent_post_id,
-                post.author_user_id,
-                post.author_label,
-                post.author_fingerprint,
-                subject,
-                body,
-                created_at,
-                status,
-                post.root_post_id,
-                current["post_id"],
-                *((1,) if withdrawal else ()),
-            ),
-        )
-        write_post_refs_without_commit(db, new_post_id, files)
-        if withdrawal:
-            # A withdrawal closes the post's poll, and its totals are
-            # hidden while it stays withdrawn (issue #1299).
-            close_poll_for_removal_without_commit(db, post.root_post_id)
-        db.connection.commit()
-    except sqlite3.IntegrityError as exc:
-        db.connection.rollback()
-        raise PostError(
-            "could not save edit — identical content already exists for this post?"
-        ) from exc
-
-    record_action(
-        db,
-        actor=edited_by,
-        action="withdraw" if withdrawal else "edit",
-        object_type="board",
-        object_id=board.id,
-        target_user_id=post.author_user_id,
-        detail=new_post_id,
+    db.connection.execute(
+        f"""
+        INSERT INTO posts
+            (post_id, board_id, parent_post_id, author_user_id, author_label,
+             author_fingerprint, subject, body, created_at, status,
+             root_post_id, edit_of_post_id{withdrawn_column})
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?{withdrawn_value})
+        """,
+        (
+            new_post_id,
+            board.id,
+            post.parent_post_id,
+            post.author_user_id,
+            post.author_label,
+            post.author_fingerprint,
+            subject,
+            body,
+            created_at,
+            status,
+            post.root_post_id,
+            current["post_id"],
+            *((1,) if withdrawal else ()),
+        ),
     )
-    reindex_post(db, board.id, post.root_post_id)
-    return get_post(db, new_post_id)
+    set_frozen_author_without_commit(db, new_post_id, *frozen_author_of(current))
+    write_post_refs_without_commit(db, new_post_id, files)
+    if withdrawal:
+        # A withdrawal closes the post's poll, and its totals are
+        # hidden while it stays withdrawn (issue #1299).
+        close_poll_for_removal_without_commit(db, post.root_post_id)
+    return new_post_id, True
 
 
 # What a withdrawn post says instead of its text (issue #675).
@@ -853,6 +1001,12 @@ def visible_post(db: Database, post_id: str) -> Post | None:
     if root is None or not link_content_visible(db, root["post_id"]):
         return None
     return _resolve_current_version(db, root)
+
+
+def current_version(db: Database, root_row: sqlite3.Row) -> Post:
+    """`_resolve_current_version` for a caller that has already read the root
+    rows and decided which may be seen (`netbbs.activity`)."""
+    return _resolve_current_version(db, root_row)
 
 
 def _resolve_current_version(db: Database, root_row: sqlite3.Row) -> Post:
@@ -984,7 +1138,9 @@ def _require_board_readable(db: Database, board: Board, user: User) -> None:
     read level -- the board's own, raised by its Community's (the cascade)
     -- and its effective minimum age, the two gates on reading a board.
     (The name requirement gates posting, not reading.) Checked by every
-    listing of a board's posts, not only by the screens that lead to one."""
+    listing of a board's posts, not only by the screens that lead to one.
+    A board deleted since the caller opened it raises `BoardGoneError`."""
+    _require_board_exists(db, board)
     require_read_gate(db, user, board)
     gate = resource_age_gate(db, user, board)
     if gate == "unverified":
@@ -1089,6 +1245,7 @@ def list_posts_page(
     does. `PostPage.held_edits` names the listed posts with an edit of
     theirs still held.
     """
+    board = _stored_board(db, board)  # as stored now (issue #1625)
     _require_board_readable(db, board, requesting_user)
     if before is not None and after is not None:
         raise ValueError("specify at most one of before/after")
@@ -1255,17 +1412,16 @@ def count_listed_posts(db: Database, board: Board) -> tuple[int, str | None]:
     runs wherever a reader or the detail screen opens the board."""
     if board.max_post_age_days is None:
         return count_visible_roots(db, board.id)
-    # The sweep's own rule: a revision expires by the later of its own and its
-    # post's original `created_at` unless exempt, and a post is listed while
-    # any revision is not expired.
+    # The sweep's own rule (`aged_revisions_sql`) unless exempt, and a post is
+    # listed while any revision is not expired.
     return count_visible_roots(
         db, board.id,
-        extra_sql="""
+        extra_sql=f"""
           AND EXISTS (
-              SELECT 1 FROM posts fresh
-              WHERE fresh.root_post_id = root.root_post_id AND fresh.board_id = root.board_id
-                AND fresh.status = 'approved'
-                AND (fresh.exempt_from_expiry = 1 OR MAX(fresh.created_at, COALESCE((SELECT origin.created_at FROM posts origin WHERE origin.post_id = fresh.root_post_id), fresh.created_at)) >= ?)
+              SELECT 1
+              FROM {aged_revisions_sql("root_post_id = root.root_post_id AND +board_id = root.board_id")} fresh
+              WHERE fresh.status = 'approved'
+                AND (fresh.exempt_from_expiry = 1 OR COALESCE(fresh.age >= julianday(?), 1))
           )""",
         extra_params=(_cutoff_iso(board.max_post_age_days),),
     )
@@ -1359,12 +1515,15 @@ def approve_post(db: Database, post: Post, *, approved_by: User) -> Post:
     Refuses a post that is no longer pending -- approved by another
     moderator, rejected, or expired since the queue was drawn. Without the
     status condition an expired post would be quietly brought back.
+
+    Matched on `post_id`, never on the row number: that may already belong
+    to a newer post the moderator has not seen (issue #1626).
     """
     _refuse_if_board_hidden(db, post.board_id)
     _require_board_permission(db, post, approved_by, BoardPermission.APPROVE)
 
     cursor = db.connection.execute(
-        "UPDATE posts SET status = 'approved' WHERE id = ? AND status = 'pending'", (post.id,)
+        "UPDATE posts SET status = 'approved' WHERE post_id = ? AND status = 'pending'", (post.post_id,)
     )
     db.connection.commit()
     if cursor.rowcount == 0:
@@ -1435,7 +1594,8 @@ def delete_post(db: Database, post: Post, *, deleted_by: User, reason: str | Non
         raise PostError("cannot delete this post: it " + ", and ".join(reasons))
 
     action = "reject" if post.status == "pending" else "delete"
-    current = db.connection.execute("SELECT status FROM posts WHERE id = ?", (post.id,)).fetchone()
+    # By `post_id`, as `approve_post` matches.
+    current = db.connection.execute("SELECT status FROM posts WHERE post_id = ?", (post.post_id,)).fetchone()
     if current is None or current["status"] != post.status:
         # Another moderator decided first -- approved it, or rejected it
         # already. A decision made on a stale copy must not delete an
@@ -1446,7 +1606,7 @@ def delete_post(db: Database, post: Post, *, deleted_by: User, reason: str | Non
     # only of the check above (Codex review on #796): a rejection authorized
     # by APPROVE must never remove a post approved in between.
     deleted = db.connection.execute(
-        "DELETE FROM posts WHERE id = ? AND status = ?", (post.id, post.status)
+        "DELETE FROM posts WHERE post_id = ? AND status = ?", (post.post_id, post.status)
     ).rowcount
     if not deleted:
         db.connection.rollback()
@@ -1546,6 +1706,7 @@ def tombstone_post(db: Database, post: Post, board: Board, *, tombstoned_by: Use
             post.root_post_id, current["post_id"], created_at,
         ),
     )
+    set_frozen_author_without_commit(db, new_post_id, *frozen_author_of(current))
     # A takedown closes the post's poll and hides its totals (issue #1299).
     close_poll_for_removal_without_commit(db, post.root_post_id)
     db.connection.commit()
@@ -1887,8 +2048,7 @@ def _require_board_permission(db: Database, post: Post, user: User, permission: 
 
 def _cutoff_iso(days: int) -> str:
     """The ISO timestamp `days` ago from now, in the same fixed format
-    `netbbs.timeutil.utc_now_iso` produces — comparable directly against
-    stored `created_at` strings, same as `list_posts_page`'s cursors."""
+    `netbbs.timeutil.utc_now_iso` produces."""
     cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)
     return cutoff.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
@@ -1940,15 +2100,20 @@ def _sweep_expired_posts(db: Database, board: Board) -> None:
     """
     if board.max_post_age_days is None:
         return
+    if not still_exists(db, "board", board):
+        # This board's age limit must not expire the posts of a newer board
+        # that took its number.
+        return
 
-    # Issue #793: a revision ages from the later of its own `created_at` and
-    # its post's original revision's. A revision carried over the Link is
+    # Issue #793: a revision ages from the latest `created_at` among its own
+    # and those of the revisions it follows. A revision carried over the Link is
     # stamped by its author's clock, display metadata that may run far behind
     # (design doc §7.2); aged by that alone, an edit expired on arrival and the
     # revision before it came back -- for a withdrawal, the very text
-    # withdrawn. An edit can now never expire before its post, while a genuine
+    # withdrawn. It can now never expire before what it replaced, while a genuine
     # later edit still keeps the post alive.
     expiry_cutoff = _cutoff_iso(board.max_post_age_days)
+    aged = aged_revisions_sql(f"board_id = {int(board.id)}")
     # Collected before either bulk statement runs below (issue #56's
     # search index): both are set-based SQL, not a per-row Python loop,
     # so the roots each one touches have to be captured with the exact
@@ -1959,28 +2124,31 @@ def _sweep_expired_posts(db: Database, board: Board) -> None:
     expiring_roots = {
         row["root_post_id"]
         for row in db.connection.execute(
-            """
-            SELECT DISTINCT root_post_id FROM posts
-            WHERE board_id = ? AND status = 'approved' AND exempt_from_expiry = 0
-                  AND MAX(posts.created_at, COALESCE((SELECT origin.created_at FROM posts origin WHERE origin.post_id = posts.root_post_id), posts.created_at)) < ?
+            f"""
+            SELECT DISTINCT root_post_id FROM {aged}
+            WHERE status = 'approved' AND exempt_from_expiry = 0 AND age < julianday(?)
             """,
-            (board.id, expiry_cutoff),
+            (expiry_cutoff,),
         ).fetchall()
     }
     db.connection.execute(
-        """
+        f"""
         UPDATE posts SET status = 'expired'
-        WHERE board_id = ? AND status = 'approved' AND exempt_from_expiry = 0
-              AND MAX(posts.created_at, COALESCE((SELECT origin.created_at FROM posts origin WHERE origin.post_id = posts.root_post_id), posts.created_at)) < ?
+        WHERE id IN (
+            SELECT id FROM {aged}
+            WHERE status = 'approved' AND exempt_from_expiry = 0 AND age < julianday(?)
+        )
         """,
-        (board.id, expiry_cutoff),
+        (expiry_cutoff,),
     )
 
     grace_days = get_expiry_grace_period_days(db)
     deletion_cutoff = _cutoff_iso(board.max_post_age_days + grace_days)
-    _deletable_where = """
-        board_id = ? AND status = 'expired' AND exempt_from_expiry = 0
-              AND MAX(posts.created_at, COALESCE((SELECT origin.created_at FROM posts origin WHERE origin.post_id = posts.root_post_id), posts.created_at)) < ?
+    _deletable_where = f"""
+        id IN (
+                  SELECT id FROM {aged}
+                  WHERE status = 'expired' AND exempt_from_expiry = 0 AND age < julianday(?)
+              )
               AND NOT EXISTS (
                   SELECT 1 FROM posts child
                   WHERE child.post_id != posts.post_id
@@ -1993,12 +2161,12 @@ def _sweep_expired_posts(db: Database, board: Board) -> None:
         row["root_post_id"]
         for row in db.connection.execute(
             f"SELECT DISTINCT root_post_id FROM posts WHERE {_deletable_where}",
-            (board.id, deletion_cutoff),
+            (deletion_cutoff,),
         ).fetchall()
     }
     db.connection.execute(
         f"DELETE FROM posts WHERE {_deletable_where}",
-        (board.id, deletion_cutoff),
+        (deletion_cutoff,),
     )
     forget_orphaned_post_refs_without_commit(db)
     forget_orphaned_polls_without_commit(db)
@@ -2046,4 +2214,6 @@ def _row_to_post(row: sqlite3.Row, *, is_edited: bool = False) -> Post:
         layout=row["layout"] if "layout" in row.keys() else "prose",
         # Absent on a schema older than issue #675's migration.
         withdrawn=bool(row["withdrawn"]) if "withdrawn" in row.keys() else False,
+        author_shown_name=frozen_author_of(row)[0],
+        author_verified_name=frozen_author_of(row)[1],
     )

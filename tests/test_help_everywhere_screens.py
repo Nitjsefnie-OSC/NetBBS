@@ -180,6 +180,79 @@ def test_show_menu_help_starts_on_a_fresh_line_and_waits_for_a_key():
     assert session.leftover == []
 
 
+def _rows_between_pauses(session) -> list[int]:
+    """How many terminal rows each help page took, prompt included."""
+    pages = re.split(r"\[Enter\][^\r\n]*", strip_ansi("".join(session.written)))[:-1]
+    # Each page's rows, from the end of the previous prompt line, plus its own prompt.
+    return [page.removeprefix("\r\n").count("\r\n") + 1 for page in pages]
+
+
+@pytest.mark.parametrize("unicode_style", [True, False])
+def test_help_taller_than_the_terminal_is_shown_a_page_at_a_time(unicode_style):
+    from netbbs.net.help_overlay import show_help
+
+    lines = [f"Line {n}" for n in range(1, 41)]
+    session = FakeSession([_DISMISS, _DISMISS], height=24)
+    asyncio.run(show_help(session, "Long help", lines, unicode_style=unicode_style))
+    text = session.text()
+    assert all(f"Line {n}" in text for n in range(1, 41))
+    assert "Long help (1/2)" in text and "Long help (2/2)" in text
+    assert "Next page, Esc closes" in text
+    assert all(rows <= 24 for rows in _rows_between_pauses(session))
+    assert session.leftover == []
+
+
+def test_plain_help_pages_count_rows_as_word_wrapping_draws_them():
+    from netbbs.net.help_overlay import show_help
+
+    # Nine 13-column words: 125 columns, but at 40 columns only two words fit
+    # a row, so each line takes five rows, not four.
+    line = " ".join(["abcdefghijklm"] * 9)
+    session = FakeSession([_DISMISS] * 10, width=40, height=24)
+    asyncio.run(show_help(session, "Wrapped help", [line] * 12))
+    assert all(rows <= 24 for rows in _rows_between_pauses(session))
+
+
+def test_esc_closes_a_paged_help_early():
+    from netbbs.net.help_overlay import show_help
+
+    session = FakeSession(["\x1b", "extra"], height=24)
+    asyncio.run(show_help(session, "Long help", [f"Line {n}" for n in range(1, 41)], unicode_style=True))
+    assert "Long help (2/2)" not in session.text()
+    assert session.leftover == ["extra"]
+
+
+def test_help_that_fits_is_not_paged():
+    from netbbs.net.help_overlay import show_help
+
+    session = FakeSession([_DISMISS], height=24)
+    asyncio.run(show_help(session, "Short help", [f"Line {n}" for n in range(1, 20)], unicode_style=True))
+    text = session.text()
+    assert "Short help" in text and "(1/" not in text and "Next page" not in text
+
+
+def test_a_resource_screens_field_help_ends_with_its_own_keys():
+    from netbbs.net.resource_editor import FieldSpec, _show_field_help
+
+    fields = [FieldSpec(key="1", label="Name", render=lambda draft: "", prompt=None, help="What callers see.")]
+    keys = [MenuEntry(label=menu_key("P", "ending posts"), brief="Approve or reject held posts")]
+    session = FakeSession([_DISMISS])
+    asyncio.run(_show_field_help(session, fields, keys=keys, unicode_style=True))
+    text = session.squeezed()
+    assert "What callers see." in text
+    assert text.index("Keys on this screen") > text.index("What callers see.")
+    assert "[P]ending posts Approve or reject held posts" in text
+
+
+def test_a_page_break_keeps_a_heading_with_the_rows_under_it():
+    from netbbs.net.help_overlay import _pages
+
+    rows = [f"row {n}" for n in range(18)] + ["", "Keys", "  a  first", "  b  second"]
+    pages = _pages(rows, 20, lambda row: 1)
+    assert pages[0][-1] == "row 17"
+    assert pages[1][0] == "Keys"
+
+
 def _detail(session, **kwargs):
     kwargs.setdefault("title", "NetBBS / Status")
     kwargs.setdefault("sections", [Section("Facts", [Field("Fact", "value")])])
@@ -208,6 +281,75 @@ def test_show_detail_help_has_a_default_title_and_names_the_page_keys_when_paged
     text = session.squeezed()
     assert "Keys on this screen" in text
     assert "< > PgUp/PgDn" in text
+
+
+def test_show_detail_help_entries_say_what_each_key_does():
+    session = FakeSession([HELP_KEY, _DISMISS, "b"])
+    _detail(session, help_about="What the node is doing.",
+            help_entries=[MenuEntry(label=menu_key("R", "efresh"), brief="Read the figures again")])
+    help_text = session.squeezed().split("What the node is doing.")[1]
+    assert "[R]efresh Read the figures again" in help_text
+
+
+# -- the picker's own screen help (issue #1514) -----------------------------------
+
+
+def _pick(session, **kwargs):
+    from netbbs.net.picker import pick_item
+
+    kwargs.setdefault("live_nav", [MenuEntry(label=menu_key("D", "elete"), brief="Remove the highlighted one")])
+    return asyncio.run(pick_item(
+        session, ["alpha", "beta"], name_of=lambda item: item, stable_id_of=["alpha", "beta"].index,
+        title="Things", empty_message="Nothing.", item_keys={"d": lambda item: asyncio.sleep(0, None)},
+        unicode_style=True, **kwargs,
+    ))
+
+
+def _help_box_rows(session) -> list[str]:
+    """The content rows of the last boxed help screen written."""
+    rows = strip_ansi("".join(session.written)).split("\r\n")
+    top = max(i for i, row in enumerate(rows) if row.startswith("╭"))
+    bottom = next(i for i in range(top, len(rows)) if rows[i].startswith("╰"))
+    return rows[top + 1:bottom]
+
+
+def test_a_picker_with_help_about_shows_its_own_help_on_one_screen():
+    session = FakeSession([HELP_KEY, _DISMISS, "b"])
+    assert _pick(session, help_about="What these things are, and what picking one does.") is None
+    rows = _help_box_rows(session)
+    text = re.sub(r" {2,}", " ", " ".join(rows))
+    assert "What these things are, and what picking one does." in text
+    assert "[D]elete Remove the highlighted one" in text
+    assert "[/] Find" in text and "B or Esc" in text
+    assert "Navigation help" not in session.text()
+    # It fits an 80x24 terminal: title, rows, bottom rule and the dismiss prompt.
+    assert len(rows) <= 20
+    assert all(len(row) <= 78 for row in rows)
+
+
+@pytest.mark.parametrize("marker_only", [True, False])
+def test_a_pickers_own_help_names_the_linked_mark_the_session_actually_sees(marker_only):
+    from netbbs.net.picker import _screen_help_lines
+    from netbbs.rendering.theme import LINKED_MARKER
+
+    text = " ".join(_plain(_screen_help_lines(
+        "Boards.", on_sort=None, has_refresh=False, has_create=False, live_nav=(), has_unpickable=False,
+        has_linked=True, linked_marker_only=marker_only, multiple=False, header_color=0,
+    )))
+    if marker_only:
+        assert f"A name ending in{LINKED_MARKER} is Linked" in text
+        assert "colour" not in text
+    else:
+        assert "A name in the Linked colour is Linked" in text
+
+
+def test_a_picker_without_help_about_keeps_its_navigation_help():
+    session = FakeSession([HELP_KEY, _DISMISS, "b"])
+    session.terminal_height = 200  # the whole help on one page: this checks what it says
+    _pick(session)
+    text = session.squeezed()
+    assert "Navigation help" in text
+    assert "Remove the highlighted one" in text
 
 
 def test_question_mark_is_help_to_a_screen_that_asks_for_it_and_a_character_otherwise():
@@ -239,7 +381,7 @@ def test_reading_a_post_has_help_and_back_still_leaves(db, alice):
     session = FakeSession(["0", "1", HELP_KEY, _DISMISS, "b", "b"])
     asyncio.run(_show_board(session, db, board, alice))
     text = session.squeezed()
-    assert "Reading a post" in text and "One post at a time." in text
+    assert "Reading a post" in text and "One post, with its files and poll." in text
     assert "[R]eply" in text.split("Reading a post")[1]
     assert session.leftover == []
 
@@ -324,7 +466,7 @@ def test_a_member_profile_has_help(db, alice):
     session = FakeSession([HELP_KEY, _DISMISS, "b"])
     asyncio.run(_show_vcard(session, db, alice, alice))
     text = session.squeezed()
-    assert "Member profile help" in text and "What this member has chosen to share" in text
+    assert "Member profile help" in text and "What this member chose to share" in text
     assert session.leftover == []
 
 
@@ -380,7 +522,7 @@ def test_the_file_listing_has_help_and_is_drawn_again(db, lane, alice, editor, k
     session = FakeSession([key, _DISMISS, "b"], editor=editor)
     asyncio.run(_show_area(session, lane, area, alice))
     text = session.squeezed()
-    assert "File area help" in text and "Arrow keys move a highlight" in text
+    assert "File area help" in text and "any pinned on top, then oldest to newest" in text
     assert "[U]pload" in text.split("File area help")[1]
     assert "pkg1.tar.gz" in text.split("File area help")[1]
     assert session.leftover == []
@@ -426,7 +568,7 @@ def test_a_received_letter_has_help(db, lane, alice, bob):
     session = FakeSession([HELP_KEY, _DISMISS, "b"])
     asyncio.run(_show_inbox_message(session, lane, bob, letter))
     text = session.squeezed()
-    assert "Reading a letter" in text and "A letter sent to you." in text
+    assert "Reading a letter" in text and "A letter to you: who sent it" in text
     assert "[F]orward" in text.split("Reading a letter")[1]
     assert session.leftover == []
 
@@ -440,7 +582,7 @@ def test_a_sent_letter_has_its_own_help(db, lane, alice, bob):
     session = FakeSession([HELP_KEY, _DISMISS, "b"])
     asyncio.run(_show_sent_message(session, lane, alice, letter))
     text = session.squeezed()
-    assert "Reading a letter" in text and "A letter you sent." in text
+    assert "Reading a letter" in text and "A letter you sent, and how far it got" in text
     assert session.leftover == []
 
 
@@ -493,7 +635,7 @@ def test_a_managed_dns_registration_has_help(lane):
         presentation=presentation,
     ))
     text = session.squeezed()
-    assert "Registration help" in text and "[R]evoke Take the name out of DNS" in text
+    assert "Registration help" in text and "[R]evoke Out of DNS now, beyond its holder" in text
     assert text.count("harbor.netbbs.org") == 2
     assert session.leftover == []
 
@@ -519,7 +661,7 @@ def test_a_linked_bbs_detail_has_help(db, lane, alice):
     assert session.leftover == []
 
 
-def test_the_ftn_status_screen_has_help_and_h_is_still_held_packets(db, lane, sysop):
+def test_the_ftn_status_screen_has_help_and_h_is_still_held_items(db, lane, sysop):
     from netbbs.net.ftn_console import ftn_status_screen
     from tests.test_ftn_console import _controls, _network
 
@@ -527,9 +669,104 @@ def test_the_ftn_status_screen_has_help_and_h_is_still_held_packets(db, lane, sy
     session = FakeSession([HELP_KEY, _DISMISS, "b"])
     asyncio.run(ftn_status_screen(session, lane, sysop, _controls()))
     text = session.squeezed()
-    assert "Echomail & netmail help" in text and "What the echomail and netmail gateway last did" in text
-    assert "[H]eld packets" in text.split("Echomail & netmail help")[1]
+    assert "Echomail & netmail help" in text and "Each network's last call and error" in text
+    assert "[H]eld items Release, save, export or delete what was held" in text.split("Echomail & netmail help")[1]
     assert session.leftover == []
+
+
+def _boxed(session) -> list[str]:
+    """The content rows of the boxed help screen a session was shown."""
+    rows = strip_ansi("".join(session.written)).split("\r\n")
+    top = max(i for i, row in enumerate(rows) if row.startswith("╭"))
+    bottom = next(i for i in range(top, len(rows)) if rows[i].startswith("╰"))
+    return rows[top + 1:bottom]
+
+
+def _fits(rows: list[str]) -> bool:
+    return len(rows) <= 20 and all(len(row) <= 78 for row in rows)
+
+
+@pytest.fixture
+def boxed_chrome(monkeypatch):
+    """Every FTN and QWKnet screen drawn in the boxed style, whose help
+    frame shows exactly how much of a terminal it takes."""
+    import dataclasses
+
+    from netbbs.net import (
+        admin_ui,
+        ftn_console,
+        ftn_links_console,
+        ftn_publish_console,
+        network_templates,
+        qwknet_console,
+    )
+
+    real = admin_ui._load_chrome
+
+    async def boxed(lane, actor):
+        return dataclasses.replace(await real(lane, actor), unicode_style=True)
+
+    for module in (ftn_console, ftn_links_console, ftn_publish_console, qwknet_console, network_templates):
+        monkeypatch.setattr(module, "_load_chrome", boxed)
+
+
+@pytest.mark.parametrize("screen", ["status", "publishing"])
+def test_the_ftn_detail_screens_explain_each_key_on_one_screen(db, lane, sysop, boxed_chrome, screen):
+    from netbbs.net import ftn_console, ftn_publish_console
+    from tests.test_ftn_console import _controls, _network
+
+    network = _network(db)
+    session = FakeSession([HELP_KEY, _DISMISS, "b"])
+    if screen == "status":
+        asyncio.run(ftn_console.ftn_status_screen(session, lane, sysop, _controls()))
+        expected = "Ask a node for files; they come to Held items"
+    else:
+        asyncio.run(ftn_publish_console.ftn_publish_screen(session, lane, sysop, network))
+        expected = "Each point's pointlist line, listed or not"
+    rows = _boxed(session)
+    assert expected in re.sub(r" {2,}", " ", " ".join(rows))
+    assert _fits(rows)
+
+
+def test_the_ftn_and_qwknet_lists_have_their_own_help_on_one_screen(db, lane, sysop, boxed_chrome):
+    from netbbs.boards.boards import create_board
+    from netbbs.ftn.address import FtnAddress
+    from netbbs.ftn.links import POINT, FtnLink, save_link
+    from netbbs.ftn.networks import set_board_area
+    from netbbs.net import ftn_console, ftn_links_console, qwknet_console
+    from netbbs.qwknet.networks import QwknetNetwork, save_network
+    from tests.test_ftn_console import _network
+
+    network = _network(db)
+    set_board_area(db, create_board(db, "general", creator=sysop), network.id, "FSX_GEN")
+    save_link(db, FtnLink(network_id=network.id, kind=POINT, address=FtnAddress(21, 1, 199, 1), session_password="x"))
+    save_network(db, QwknetNetwork(name="DOVE-Net", our_id="NETBBS", hub_id="VERT", host="vert.synchro.net"))
+    screens = {
+        "The FTN networks this BBS is on": lambda s: ftn_console.ftn_networks_screen(s, lane, sysop),
+        "This network's points and downlinks": lambda s: ftn_links_console.ftn_links_screen(s, lane, sysop, network),
+        "Every echo and file echo this BBS carries":
+            lambda s: ftn_links_console.offered_areas_screen(s, lane, sysop, network),
+        "The QWK networks this BBS is on": lambda s: qwknet_console.qwknet_networks_screen(s, lane, sysop),
+    }
+    for about, run in screens.items():
+        session = FakeSession([HELP_KEY, _DISMISS, "b"])
+        asyncio.run(run(session))
+        rows = _boxed(session)
+        assert about in " ".join(rows), about
+        assert _fits(rows), (about, len(rows))
+
+
+def test_the_ftn_template_pick_says_what_each_template_fills_on_one_screen(db, lane, sysop, boxed_chrome):
+    """Issue #1517: [C]reate's pick of fsxNet, nixNet, FidoNet or Blank."""
+    from netbbs.net import ftn_console
+
+    session = FakeSession(["c", HELP_KEY, _DISMISS, "b", "b"])
+    asyncio.run(ftn_console.ftn_networks_screen(session, lane, sysop))
+    rows = _boxed(session)
+    text = re.sub(r" {2,}", " ", " ".join(rows))
+    for name in ("fsxNet", "nixNet", "FidoNet", "Blank", "never fills a password"):
+        assert name in text, name
+    assert _fits(rows), len(rows)
 
 
 # -- account screens -------------------------------------------------------------
@@ -577,8 +814,8 @@ def test_verify_identity_has_help(db, sysop, alice):
     session = FakeSession([HELP_KEY, _DISMISS, "b"])
     asyncio.run(_verify_user(session, db, sysop, alice))
     text = session.squeezed()
-    assert "Verify identity help" in text and "[A]ge Attest the birthdate you checked" in text
-    assert "[R]evoke" not in text.split("Verify identity help")[1].split("Keys that work everywhere")[0]
+    assert "Field help" in text and "The date of birth you checked" in text
+    assert "[R]evoke does" in text
     assert text.count("Verifying alice") == 2
     assert session.leftover == []
 
@@ -591,7 +828,11 @@ def test_revoke_which_has_help_and_still_asks(db, sysop, alice):
     attest_name(db, alice, "Alice Liddell", verifier=sysop)
     # Help, then [A]ge, then "no" at the confirmation.
     session = FakeSession([HELP_KEY, _DISMISS, "a", "n"])
-    asyncio.run(_revoke_one(session, db, sysop, alice))
+    lane = DatabaseLane(db.path)
+    try:
+        asyncio.run(_revoke_one(session, lane, sysop, alice))
+    finally:
+        lane.close()
     text = session.squeezed()
     assert "Revoke help" in text and "[A]ge Withdraw the verified age" in text
     assert text.count("Revoke which:") == 2
@@ -630,7 +871,7 @@ def test_the_monitor_has_help_and_repaints(lane, sysop, editor, key):
         session, lane, sysop, _controls(), disconnect=lambda entry: asyncio.sleep(0),
     ))
     text = session.squeezed()
-    assert "Monitor help" in text and "[S]noop Watch the selected caller's screen" in text
+    assert "Monitor help" in text and "[S]noop Watch their screen live" in text
     # Repainted in full after the help: the table's header row comes back.
     assert "USER" in text.split("Monitor help")[1]
     assert session.leftover == []
@@ -639,7 +880,7 @@ def test_the_monitor_has_help_and_repaints(lane, sysop, editor, key):
 def test_the_first_sysop_credential_question_has_help(lane):
     from netbbs.admin.__main__ import _bootstrap_first_sysop
 
-    session = FakeSession(["sysop", HELP_KEY, _DISMISS, "p", "hunter2", "hunter2", "n", "n"])
+    session = FakeSession(["sysop", HELP_KEY, _DISMISS, "p", "hunter2pw", "hunter2pw", "n", "n"])
     user = asyncio.run(_bootstrap_first_sysop(session, lane))
     assert user.username == "sysop"
     text = session.squeezed()

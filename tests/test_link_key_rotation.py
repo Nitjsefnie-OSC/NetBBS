@@ -145,7 +145,7 @@ def test_a_peer_refuses_content_the_old_key_signed_after_a_compromise_response()
     rotated = rotate_operational_key(alice, purpose="signing", compromised=True)
     _learn_rotation(bob_node, rotated)
 
-    with pytest.raises(LinkProtocolError):
+    with pytest.raises(LinkProtocolError, match="board_genesis from origin .* does not verify"):
         bob_node.handle_events(alice.fingerprint, [signed_before.to_dict()])
     # Signed again under the new key, it is the same object, and accepted.
     resigned = dict(signed_before.to_dict())
@@ -348,7 +348,7 @@ def test_the_offline_command_refuses_while_the_node_runs(db, tmp_path):
         session, db, None, purpose="signing", compromised=False, identity_dir=tmp_path / "identity",
     ))
     assert status == 1
-    assert "Stop it first" in _written_text(session)
+    assert "Stop it first" in " ".join(_written_text(session).split())
 
 
 def test_the_offline_command_rotates_and_audits(db, tmp_path):
@@ -484,7 +484,7 @@ def test_the_command_checks_for_a_running_node_before_opening_the_database(tmp_p
 
     db_path = tmp_path / "netbbs.db"
     (tmp_path / "netbbs.pid").write_text(str(os.getpid()))
-    with pytest.raises(SystemExit, match="Stop it first"):
+    with pytest.raises(SystemExit, match=r"Stop\s+it\s+first"):
         main(["rotate-key", "signing", "--db", str(db_path)])
     assert not db_path.exists()
 

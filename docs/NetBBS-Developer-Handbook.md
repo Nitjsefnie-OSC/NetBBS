@@ -36,7 +36,7 @@ a BBS. A door does not need to implement Link merely to publish game results;
 use the outbound hook. NetBBS has no general external plugin API granting
 arbitrary access to accounts, private mail, or administration.
 
-Current compatibility identifiers are **door API 4**, durable **Link envelope
+Current compatibility identifiers are **door API 5**, durable **Link envelope
 version 1**, and **real-time Link protocol version 4**. They version different
 contracts; none is interchangeable with the package version. Link v1 is still
 a pre-freeze protocol. Independent interoperability is unclaimed pending
@@ -80,7 +80,7 @@ directories for experiments.
    `_load_door_info`, input helpers, `out_line`/`out_prompt`, and main loop
    show a complete stdlib-only application. Run the installed example with
    `python -m netbbs.doors.bundled.retro_trivia` in a real terminal.
-2. Register that bundled example through **SysOp → Content → Doors → Gallery**
+2. Register that bundled example through **Content ▸ Doors ▸ Gallery**
    and play it over the caller transports you intend to support.
 3. For your own program, use the **native-stdio** or **native-python-module**
    template. Set the absolute interpreter/executable, argv, and persistent
@@ -241,8 +241,11 @@ Two kinds of registration deliberately get none of it:
 | `terminal_width`, `terminal_height` | Current geometry; rewritten mid-run if the caller resizes and the door opted in (see the resize section above). |
 | `color_depth` | `truecolor`, `256` or `16`. `16` is a classic BBS terminal that shows only the 16 ANSI colours: draw with SGR 30-37/40-47 and bold for bright. NetBBS rewrites 256-colour and truecolor codes to the nearest of the 16 for such a caller anyway, so a door that ignores the value still shows, only less finely. |
 | `unicode_style` | The caller's own NetBBS glyph preference, so a door can match what they already chose. |
+| `charset` | What the caller's terminal can show: `utf-8`, `cp437` or `ascii`. NetBBS converts the door's output to it, and a character the set lacks becomes the nearest substitute, or `?`. `unicode_style` cannot tell you this, because it is true on a CP437 terminal too, so check `charset` before drawing with characters outside CP437, such as quadrant blocks. Added within `door_api` 5 in NetBBS 7.42.0: an older node omits it, so keep today's behaviour as the fallback. |
+| `quadrants` | Whether the caller's terminal shows the quarter blocks, U+2596–U+259F: true only for a `utf-8` terminal whose caller has them on. A UTF-8 font can lack them (PuTTY's default fonts do), and the caller's **Quarter blocks** preference says so: NetBBS turns it off for PuTTY's answerback, and the caller can set it either way. When it is false, NetBBS replaces each quarter block with the nearest half or full block, so draw with half blocks yourself for a finer picture. Added within `door_api` 5 in NetBBS 7.43.0: an older node omits it, so fall back on `charset`. |
 | `transport` | `telnet`, `ssh`, `web`, `local`, or `unknown`. Key decoding and latency assumptions differ, particularly for the browser terminal. |
 | `timezone` | The node's display timezone as an IANA name, for in-game clocks. Node-wide: NetBBS has no per-caller timezone. |
+| `datetime_format` | The node's date and time display format, a Python `strftime` pattern such as the default `%d.%m.%Y %H:%M`, so a door can show dates the way the rest of the node does. It only ever uses `%Y %m %d %H %M %S %y %I %p %A %a %B %b %Z %z %%`, and NetBBS validates it, so it is safe to hand to `strftime`. It may contain `%Z` or `%z`, so format an aware time converted to `timezone`, not a naive one. Node-wide, like `timezone`. Added within `door_api` 5 in NetBBS 7.41.0: an older node omits it, so keep a fallback such as a profile setting of your own. |
 | `node_name` | The node's display name, which a SysOp may change at any time. |
 | `node_id` | A stable, opaque per-node identifier which survives a rename. Key a door's world on this, not on `node_name`. Not a credential. |
 | `session_limit_seconds` | The effective wall-clock cap for *this* launch — the tighter of the profile's limit and any lower bound the launch itself imposes — so a door can warn before it is cut off. Absent when nothing bounds the run. |
@@ -259,6 +262,10 @@ are, not what they may do.
 
 The version field is the contract discriminator. For supported versions, allow
 documented optional fields to be absent and ignore unknown additive fields.
+A field may also be added within a version, without a `door_api` bump, when
+a door that ignores it loses nothing: `datetime_format`, `charset` and
+`quadrants` arrived that way in `door_api` 5. Such a field is documented with the NetBBS release that first
+sends it, and is absent on older nodes.
 Require whichever identity or capability fields your own feature actually
 needs, and fail clearly if they are unavailable. The implementation currently
 publishes `unicode_style` as a boolean.
@@ -294,7 +301,7 @@ test for it:
 
 ```json
 "outbound": {
-  "label": "Blacksite.door",
+  "label": "Karst41.door",
   "directory": "outbound",
   "results": "/home/netbbs/.netbbs/door-outbound/3",
   "boards": ["Chronicle"],
@@ -450,8 +457,8 @@ Backups leave those out rather than carry a name that does not travel.
 ### Game events and standings
 
 Since `door_api` 5 a door can report what a caller earned -- a rank, a
-top-tier achievement, a season's medals, a capture, a perfect round -- and a
-top-ten standings table. Nothing is published when you report it: NetBBS keeps
+top-tier achievement, a season's medals, a capture, a perfect round, or a
+new season of the game itself -- and a top-ten standings table. Nothing is published when you report it: NetBBS keeps
 the event in a bounded journal, and a chat bot the SysOp granted your door
 announces it, in a sentence NetBBS words, in the channel the SysOp chose.
 `!top <door>` answers your standings. Both go through the same drop directory
@@ -462,7 +469,7 @@ for your door, a switch of its own beside posting:
 
 ```json
 "events": {
-  "types": ["rank", "achievement", "medal", "capture", "perfect"],
+  "types": ["rank", "achievement", "medal", "capture", "perfect", "season"],
   "events_per_hour": 12,
   "title_max": 80,
   "standings_rows": 10
@@ -475,6 +482,7 @@ short title:
 ```json
 {"event": {"type": "rank", "user_id": 12, "title": "Merchant Captain"}}
 {"event": {"type": "medal", "user_ids": [7, 12, 31], "title": "Season 4"}}
+{"event": {"type": "season", "title": "7 missions, through November"}}
 ```
 
 | `type` | `title` | What a bot says |
@@ -484,10 +492,15 @@ short title:
 | `medal` | the season, with `user_ids` (1-3, gold first) instead of `user_id` | `Season 4 of War Dialer closed: gold Vex, silver Quill, bronze Nib.` |
 | `capture` | what was captured | `Quill captured the Kowloon exchange in War Dialer.` |
 | `perfect` | optional: the round's topic | `Mara answered every question in a Retro Trivia round (Arcade Classics).` |
+| `season` | what the new season holds, with no `user_id` | `A new Lunar Lander season begins: 7 missions, through November.` |
 
 - The set is fixed: another `type` is refused, and you cannot word the line.
   The handle is looked up when the bot announces, so a renamed caller shows
-  under their new name.
+  under their new name. Send a type only when `types` lists it: `season`
+  arrived within `door_api` 5 in NetBBS 7.43.0, and an older node refuses it.
+- A `season` event names nobody, so it is never dropped for consent and is
+  refused if it carries a `user_id`. It counts against `events_per_hour` like
+  any other. Send one when a season starts, not on every launch.
 - `title` is one plain line of at most 80 characters; control characters and
   line breaks become spaces.
 - **Report only what was earned live, in this session.** A save upgraded to a
@@ -632,6 +645,9 @@ All paths below have prefix `/link/v1`. The braces are path parameters.
 | POST `/peers/{fingerprint}` | Authenticated peer discovery |
 | POST `/inventory/{fingerprint}` | Signed bounded catch-up request |
 | POST `/trust-pull/{fingerprint}` | Pull authorized trust material |
+| POST `/trust-deposit/{fingerprint}` | Leave one's own signed trust objects with the node that relays for it |
+| POST `/attestation-bundle` | Deliver an issuer's sealed attestation snapshot; the bundle authenticates itself |
+| POST `/identities/{fingerprint}` | Fetch the hello bundles held for named fingerprints |
 | POST `/file-chunk/{fingerprint}` | Request bounded file bytes and signed response metadata |
 | POST `/relay-consent/{fingerprint}` | Negotiate relay consent |
 | POST `/relay-mailbox/{fingerprint}/deposit` | Deposit relayed work for an unreachable recipient |
@@ -768,13 +784,16 @@ two-way exchange explicit without relying on discovery scheduling.
 2. In two separate terminals using the environment's interpreter, change to
    `node-a` or `node-b` and run `python -m netbbs --config netbbs.toml`.
    The full-peer warning is expected for these loopback configurations.
-3. Connect to each Telnet port and open **SysOp → Link status**. Confirm the
-   peer identities. Record the fingerprints before testing restart.
-4. On A, create a board through **Content → Message boards**, then use its
+3. Connect to each Telnet port and open **Operations ▸ Link status**. Confirm the
+   peer identities, then **Establish** the other node under **Peers** on both
+   sides: until then nothing is exchanged. Record the fingerprints before
+   testing restart.
+4. On A, create a board through **Content ▸ Message boards**, then use its
    **Link this board** action. Review and save the settings shown by the
    current editor. Post a new message after promotion.
-5. On B, inspect/carry the linked resource as needed and browse the materialized
-   post. Confirm author identity and body, not merely an incremented event count.
+5. On B, inspect/carry the linked resource as needed, approve the post in the
+   board's **Queue** (an author new to B needs approval), and browse it.
+   Confirm author identity and body, not merely an incremented event count.
    Posts created before promotion remain local.
 6. Send mail from A to the account on B, using B's full fingerprint as the node
    address to avoid naming ambiguity. Read the delivered mail on B and inspect
@@ -783,11 +802,10 @@ two-way exchange explicit without relying on discovery scheduling.
    with B offline during a post, then verify catch-up after B returns.
 
 The existing [quickstart smoke script](../scripts/link_quickstart_smoke_test.py)
-covers this class of flow with real node processes and a scripted terminal
-client. It still imports stdlib `telnetlib`, so run it with Python 3.11/3.12;
-Python 3.13+ removed that module. The normal node is not dependent on it.
-Use separate free ports and inspect its actual assertions before treating a
-scripted run as evidence for a changed UI.
+walks this flow with two real node processes and a scripted Telnet caller, in
+about half a minute. It picks free ports, keeps its nodes from reaching anything
+but loopback, and removes everything it made. Inspect its actual assertions
+before treating a run as evidence for a changed UI.
 
 ## Contributing to NetBBS
 
@@ -875,14 +893,15 @@ with `netbbs.net.row_numbers.read_row_number`, and give a `FieldSpec` no key
 at all, since `edit_resource_draft` numbers fields by their position.
 
 For bundled door presentation, inspect real renders, not just width tests.
-[door_gallery.py](../scripts/door_gallery.py) renders the vendored War Dialer
-and Voidrunner, for website captures and bump checks. A game's own presentation
+[door_gallery.py](../scripts/door_gallery.py) renders the vendored War Dialer,
+Voidrunner and Lunar Lander, for website captures and bump checks. A game's own presentation
 contract lives in its repository's `docs/design.md`.
 
-The three bundled games are developed in their own repositories,
+The four bundled games are developed in their own repositories,
 [Thiesi/Voidrunner](https://github.com/Thiesi/Voidrunner),
-[Thiesi/RetroTrivia](https://github.com/Thiesi/RetroTrivia) and
-[Thiesi/WarDialer](https://github.com/Thiesi/WarDialer), each with its own
+[Thiesi/RetroTrivia](https://github.com/Thiesi/RetroTrivia),
+[Thiesi/WarDialer](https://github.com/Thiesi/WarDialer) and
+[Thiesi/LunarLander](https://github.com/Thiesi/LunarLander), each with its own
 suite and design notes. NetBBS ships one tagged release of each single file:
 `scripts/vendor_door.py <door> <tag>` downloads it, checks it against the
 release's checksums and the tagged commit, and records its origin in
@@ -895,7 +914,8 @@ names NetBBS imports: `_default_save_dir`, `PilotBusy` and
 `maintenance_session` from Voidrunner for its backup gate, and
 `inspect_world`, `world_session`, `administer_world`, `WorldStateError` and
 `_event_plain` from War Dialer for its backup and SysOp controls. NetBBS imports
-nothing from Retro Trivia.
+nothing from Retro Trivia or Lunar Lander; it checks Lunar Lander's records by
+their SQLite application ID and schema version.
 
 ### Documentation changes
 
@@ -931,7 +951,7 @@ Use `python -m netbbs --help` for the complete installed CLI.
 Every `[link]` policy key (seeds, sync interval, relay consent and capacity,
 peer and carried-resource caps, catalogue and transfer limits, request rate,
 diagnostic retention, live-relay bounds), all of `[throttle]` and all of
-`[shutdown]` can also be set from **Settings → Network & login limits**
+`[shutdown]` can also be set from **Settings ▸ Operating limits**
 (`netbbs.net.policy_settings`, issue #730). Per key: an explicit TOML or CLI
 value wins (`NodeConfig.explicit_keys` records which keys were supplied), then
 a console value stored in `node_config` as `policy.<section>.<name>`, then the
@@ -944,8 +964,9 @@ Link configuration additionally includes seeds, sync interval, advertised
 addresses, relay consent/capacity, real-time listener settings, peer/carried-resource
 caps, request rate/burst, and trust transport limits. The field definitions,
 TOML loader, and validation in `LinkConfig`/`NodeConfig` are the complete
-reference for accepted names and ranges. Unknown invented fields do not enable
-a missing feature. Read [nodeconfig tests](../tests/test_nodeconfig.py) for
+reference for accepted names and ranges. Every section is checked in one place,
+`_checked_sections`, against the types of the config dataclasses: an unknown
+section or setting, or a value of the wrong type, is refused. Read [nodeconfig tests](../tests/test_nodeconfig.py) for
 precedence, invalid values, and compatibility cases.
 
 Use distinct state paths for concurrent test nodes. Relative paths are relative
@@ -964,9 +985,21 @@ python -m pytest tests/test_doors_runtime.py tests/test_doors_resize.py tests/te
 ```
 
 Choose the relevant command, rather than running both for unrelated changes.
-For the full suite, use `python -m pytest`. On Windows, a writable test temp
-directory and `-p no:cacheprovider --basetemp=<path>` can avoid sandbox/temp
-permission problems. Use a disposable basetemp directory; pytest manages it.
+For the full suite, use `python -m pytest -n auto --dist worksteal`, then
+`python -m pytest -m timing_sensitive` for the tests a parallel run skips.
+Before a release, also run
+`python -m pytest -n auto --dist worksteal --clock-offset-days 365`: it moves
+the calendar a year ahead and finds tests that will expire.
+Run `python scripts/link_quickstart_smoke_test.py` then as well.
+Windows skips the tests for POSIX features, so run the suite on NetBSD, too.
+[Issue #1644](https://github.com/Thiesi/NetBBS/issues/1644) records a full run
+there: the system, the versions, the results and what else was tried by hand.
+A PR needs its targeted tests; the full check runs once before each release
+(see `AGENTS.md`). On Windows, `-p no:cacheprovider --basetemp=.test-tmp/pytest`
+can avoid sandbox/temp permission problems. Use that one name: each run replaces
+it, while pytest never cleans a new name, so the suite refuses any other basetemp
+inside the checkout. `python scripts/clean_scratch.py` removes test scratch, and
+`--report` counts it across every worktree without deleting anything.
 
 For doors, inspect [runtime tests](../tests/test_doors_runtime.py),
 [resize tests](../tests/test_doors_resize.py),

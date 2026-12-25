@@ -29,7 +29,7 @@ from netbbs.link.protocol import (
 )
 from netbbs.net import chat_flow
 from netbbs.timeutil import utc_now_iso
-from tests.test_bot_runtime import FakeSession, eventually, next_line
+from tests.test_bot_runtime import CROSS_PROCESS_TIMEOUT, FakeSession, eventually, next_line
 from tests.test_chat_bots import sysop, alice, channel  # noqa: F401
 from tests.test_chat_flow_moderation import db, lane, hub, presence, mailbox, history  # noqa: F401
 
@@ -283,7 +283,7 @@ def test_block_replies_through_the_real_chat_loop_paged_when_tall(db, lane, hub,
         async def say(text, needle):
             session.input.put_nowait(text)
             try:
-                await eventually(lambda: needle in _plain(session.written), timeout=8)
+                await eventually(lambda: needle in _plain(session.written))
             except TimeoutError:
                 raise AssertionError(_plain(session.written)[-2000:])
 
@@ -321,7 +321,7 @@ def test_block_replies_through_the_real_chat_loop_paged_when_tall(db, lane, hub,
             assert "[BOT] Peer.bot · Node stats" in replayed and "row 12" in replayed
             assert "page 1 of" not in replayed
             session.input.put_nowait("/quit")
-            await asyncio.wait_for(task, 5)
+            await asyncio.wait_for(task, CROSS_PROCESS_TIMEOUT)
         finally:
             if task and not task.done():
                 task.cancel()
@@ -457,18 +457,18 @@ def test_wire_bounds_for_blocks(tmp_path):
     oversized = {"title": "T", "rows": [{"text": "x" * 200}] * 80}
     frame = build_channel_message_frame("c", "Baud.bot", "Baud.bot", "fallback", utc_now_iso(), block=block)
     assert frame.payload["block"] == block
-    with pytest.raises(LinkProtocolError):
+    with pytest.raises(LinkProtocolError, match="channel_message payload.block exceeds 12288 bytes"):
         build_channel_message_frame("c", "Baud.bot", "Baud.bot", "fallback", utc_now_iso(), block=oversized)
-    with pytest.raises(LinkProtocolError):
+    with pytest.raises(LinkProtocolError, match="channel_message payload.block must be an object"):
         build_channel_message_frame("c", "Baud.bot", "Baud.bot", "fallback", utc_now_iso(), block="text")
     build_bot_frame("bot_result", {"request_id": "r", "error": "", "private": {"text": "x", "block": block}})
-    with pytest.raises(LinkProtocolError):
+    with pytest.raises(LinkProtocolError, match="private.block exceeds 12288 bytes"):
         build_bot_frame("bot_result", {"request_id": "r", "error": "", "private": {"text": "x", "block": oversized}})
     entry = {"kind": "message", "author_label": "Baud.bot@n", "author_node_fingerprint": "n",
              "author_user_id": "Baud.bot", "content_id": None, "body": "fallback", "body_truncated": False,
              "created_at": utc_now_iso()}
     build_scrollback_snapshot_frame("c", "r", [{**entry, "block": block}])
-    with pytest.raises(LinkProtocolError):
+    with pytest.raises(LinkProtocolError, match="block belongs on a message"):
         build_scrollback_snapshot_frame("c", "r", [{**entry, "kind": "action", "block": block}])
 
 

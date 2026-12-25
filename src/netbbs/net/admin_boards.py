@@ -71,8 +71,8 @@ from netbbs.link.boards import (
     offer_board_origin_transfer,
     set_board_posting,
 )
-from netbbs.ftn.networks import list_networks
-from netbbs.net.ftn_console import board_echo_action, board_echo_rows
+from netbbs.ftn.networks import board_area, list_networks
+from netbbs.net.ftn_console import board_echo_action, board_echo_rows, board_origin_action
 from netbbs.link.node_profiles import identity_for_peer
 from netbbs.link.communities import (
     LinkCommunitiesError,
@@ -115,6 +115,7 @@ from netbbs.net.resource_editor import (
     text_field,
 )
 from netbbs.net.session import Session, write_prompt
+from netbbs.net.live_access import recheck_visits
 from netbbs.net.menu_description_preference import menu_description_level
 from netbbs.net.redraw_preference import redraw_in_place_enabled
 from netbbs.net.breadcrumb_preference import breadcrumb_collapsed_enabled
@@ -134,9 +135,10 @@ from netbbs.rendering import (
     screen_title,
 )
 from netbbs.rendering.detail import Field, Note, Section
+from netbbs.row_identity import permanent_id
 from netbbs.storage.database import Database
 from netbbs.storage.execution import DatabaseLane
-from netbbs.timeutil import format_for_display, resolve_display_preferences
+from netbbs.timeutil import content_date_for_display, resolve_display_preferences
 from netbbs.net.admin_ui import (
     _announce,
     _announce_line,
@@ -466,8 +468,10 @@ async def _community_menu(
         elif choice == HELP_KEY:
             await show_menu_help(
                 session, "Communities help", _COMMUNITY_MENU,
-                about="A Community is a topic with its own boards, chat channels, file areas and games. "
-                      "Callers reach them under Topics on the main menu.",
+                about="A Community gathers boards, file areas, chat channels and doors around one topic; "
+                      "callers find it under Topics on the main menu. Its defaults (levels, age, name rule) "
+                      "apply to every resource inside that leaves its own field at 'none', from the next "
+                      "time a caller opens one. List opens a Community to edit, reorder or remove it.",
                 header_color=header_color, unicode_style=unicode_style,
             )
             await _draw_community_menu(session, description_level, redraw_in_place, unicode_style, collapsed, header_color)
@@ -530,9 +534,9 @@ def _community_field_specs(
             prompt=bool_field("hidden"), step=bool_step("hidden"),
             brief="Hide from the communities list",
             help=(
-                "Delists this Community from ordinary browsing without deleting it. A SysOp "
-                "still sees it everywhere; boards/areas/channels inside keep working normally "
-                "for anyone who already knows to look for them."
+                "Takes it off Topics for everyone but SysOps. Its boards, areas and channels still "
+                "appear in the main lists and keep working; the help-desk bot leaves them out, and "
+                "FTN file requests cannot fetch its files."
             ),
         ),
         FieldSpec(
@@ -542,9 +546,9 @@ def _community_field_specs(
             prompt=_optional_int_field("default_min_read_level", "Default minimum read level"),
             brief="Default read level, inherited",
             help=(
-                "The read-level floor every board/area/channel in this Community inherits "
-                "unless it sets its own. 'none' means no inherited floor -- each resource's "
-                "own level (or lack of one) applies instead."
+                "The read level of every board and file area in this Community whose own Min read "
+                "level is 'none'. Chat channels keep their own level. 'none' here: those resources "
+                "are open to every level."
             ),
         ),
         FieldSpec(
@@ -554,8 +558,8 @@ def _community_field_specs(
             prompt=_optional_int_field("default_min_write_level", "Default minimum write level"),
             brief="Default write level, inherited",
             help=(
-                "The write-level floor every board/area/channel in this Community inherits "
-                "unless it sets its own. 'none' means no inherited floor."
+                "The level needed to post or upload in every board and file area in this Community "
+                "whose own Min write level is 'none'. 'none' here: anyone who can read may write."
             ),
         ),
         FieldSpec(
@@ -565,8 +569,8 @@ def _community_field_specs(
             prompt=_min_age_field("default_min_age", "default_age_requirement"),
             brief="Default min. age, inherited",
             help=(
-                "The minimum-age gate every board/area/channel in this Community inherits "
-                "unless it sets its own. 'none' means no inherited gate."
+                "The minimum age for every board, file area and channel in this Community whose own "
+                "Min age is 'none'. 'none' here: no age gate."
             ) + _VERIFIED_AGE_HELP,
         ),
         FieldSpec(
@@ -575,8 +579,8 @@ def _community_field_specs(
             render=lambda d: _name_requirement_label(d.get("default_name_requirement")),
             prompt=_name_requirement_field("default_name_requirement"),
             step=_name_requirement_step("default_name_requirement"),
-            help=_NAME_REQUIREMENT_HELP + " Message boards/file areas/chat channels in this "
-            "Community inherit this unless they set their own.",
+            help=_NAME_REQUIREMENT_HELP + " Applies to every board, file area and channel in this "
+            "Community whose own Name requirement is 'none'.",
             brief="Default name rule, inherited",
         ),
     ]
@@ -741,6 +745,11 @@ async def _list_communities_screen(
             columns=_COMMUNITY_COLUMNS,
             column_values_of=_community_columns,
             title="Communities", own=True,
+            help_about=(
+                'The Communities in the order callers see them under Topics, with their default read and '
+                'write levels, whether they are listed, and their default gates. Gates: 18+ an age, name '
+                'a verified name, name+ one shown. Pick one to edit, move or remove it.'
+            ),
             empty_message="No Communities yet.",
             start_stable_id=reopen_at,
             redraw_in_place=await lane.run(redraw_in_place_enabled, actor),
@@ -1001,8 +1010,10 @@ async def _board_menu(
         elif choice == HELP_KEY:
             await show_menu_help(
                 session, "Message boards help", _BOARD_MENU,
-                about="Add message boards and change or remove existing ones. Pick a board from the "
-                      "list to edit it.",
+                about="Message boards on this node, carried Linked boards included. List opens a board "
+                      "on its own screen: its fields change who may read and post, moderation and "
+                      "retention, saved with Save and in force at once; its actions review pending posts, "
+                      "reorder, Link or remove it. Ctrl-H there explains each field.",
                 header_color=header_color, unicode_style=unicode_style,
             )
             await _draw_board_menu(session, description_level, redraw_in_place, unicode_style, collapsed, header_color)
@@ -1066,9 +1077,9 @@ def _board_field_specs(
             prompt=_optional_int_field("min_read_level", "Minimum read level"),
             brief="Level required to read it",
             help=(
-                "The permission level a caller needs to read this board. 'none' inherits "
-                "the parent Community's own default read level if it has one set, or falls "
-                "back to no gate."
+                "The level a caller needs to see and read this board. 'none' uses its Community's "
+                "default read level, or no gate outside one. A Read only or Read and post grant "
+                "(Grant moderator) lets its holder past it."
             ),
             section="Access",
         ),
@@ -1078,9 +1089,9 @@ def _board_field_specs(
             prompt=_optional_int_field("min_write_level", "Minimum write level"),
             brief="Level required to post",
             help=(
-                "The permission level a caller needs to post here. 'none' inherits the "
-                "parent Community's own default write level if it has one set, or falls "
-                "back to no gate."
+                "The level a caller needs to post here; below it the board is read only. 'none' "
+                "uses its Community's default write level, or no gate outside one. A Read and post "
+                "grant (Grant moderator) lets its holder past it."
             ),
             section="Access",
         ),
@@ -1090,9 +1101,9 @@ def _board_field_specs(
             prompt=_min_age_field("min_age", "age_requirement"),
             brief="Minimum caller age required",
             help=(
-                "The minimum caller age required to read or post here, checked against a "
-                "caller's own birthdate (Your profile › Name & details) even if they've "
-                "chosen not to show it publicly. 'none' means no age gate."
+                "The minimum age to see, read or post here, checked against a caller's birthdate "
+                "even if they keep it private. Too young: the board is not listed for them. 'none' "
+                "uses its Community's default, or no gate outside one."
             ) + _VERIFIED_AGE_HELP,
             section="Access",
         ),
@@ -1103,9 +1114,9 @@ def _board_field_specs(
             prompt=_name_requirement_field(),
             step=_name_requirement_step(),
             help=_NAME_REQUIREMENT_HELP + (
-                " On a board carrying an FTN echo, 'verified_and_displayed' also sends that name to the "
-                "network as the poster's From, and refuses a post from anyone, you included, without one "
-                "that fits its 35 bytes."
+                " 'none' uses its Community's rule. On a board carrying an FTN echo, "
+                "'verified_and_displayed' also sends that name to the network as the poster's From, and "
+                "refuses a post from anyone, you included, without one that fits its 35 bytes."
             ),
             brief="How posters must be identified",
             section="Access",
@@ -1119,9 +1130,9 @@ def _board_field_specs(
             ),
             brief="Parent community, if any",
             help=(
-                "The Community this board belongs to, if any -- a board inside a Community "
-                "can inherit its default read/write/age/name-requirement settings instead of "
-                "each needing its own. 'none' keeps this board outside every Community."
+                "The Community it is listed under in Topics. Its fields left at 'none' then take that "
+                "Community's defaults; moving it to another Community changes them at once. 'none': "
+                "outside every Community, still in the main board list."
             ),
             section="Organization",
         ),
@@ -1136,8 +1147,8 @@ def _board_field_specs(
             ),
             brief="Where it's grouped in listings",
             help=(
-                "Where this board is grouped when browsing listings -- purely organizational, "
-                "has no effect on who can read or post."
+                "The folder it is listed in when callers browse boards (Content > Categories). Has no "
+                "effect on who can read or post. 'none': listed at the top level."
             ),
             section="Organization",
         ),
@@ -1154,7 +1165,11 @@ def _board_field_specs(
             render=lambda d: "yes" if d.get("moderated") else "no",
             prompt=bool_field("moderated"), step=bool_step("moderated"),
             brief="New posts need approval first",
-            help="New posts need a moderator or SysOp to approve them before anyone else can see them.",
+            help=(
+                "New posts wait under Pending posts until a moderator or SysOp approves them; only the "
+                "author sees one before then. Turning it off releases nothing: posts already waiting "
+                "still need approving."
+            ),
             section="Moderation",
         ),
         FieldSpec(
@@ -1180,9 +1195,10 @@ def _board_field_specs(
             prompt=_optional_int_field("max_post_age_days", "Max post age in days"),
             brief="Expire posts after N days",
             help=(
-                "Posts older than this expire: readers no longer see them, and they are deleted once "
-                "the node's grace period (Settings, Limits & retention) has passed too. 'unlimited' "
-                "keeps every post indefinitely."
+                "Posts older than this expire, posts already here included, the next time the board is "
+                "opened: readers no longer see them, and they are deleted for good once the node's grace "
+                "period (Settings, Limits & retention) has passed too. Raising it later does not bring "
+                "an expired post back. 'unlimited' keeps every post."
             ),
             section="Moderation",
         ),
@@ -1265,7 +1281,7 @@ async def _board_link_rows(
 
 async def _board_screen(
     session: Session, lane: DatabaseLane, actor: User, *, existing: Board | None = None,
-    link_context: LinkContext | None = None,
+    link_context: LinkContext | None = None, initial_name: str = "",
 ) -> Board | None:
     """A message board's one screen (issue #1081, design doc §3.5), and the
     screen that creates one. Above the fields: its posts and latest
@@ -1275,7 +1291,8 @@ async def _board_screen(
     [P]ending posts, [H]istory, and the Link ones -- are offered while
     nothing waits to be saved. Creating uses the same screen with an empty
     draft and no actions, and returns the board it created; nothing is
-    written before [S]ave either way."""
+    written before [S]ave either way. `initial_name` fills in a new board's
+    name: a bad echo's [C]reate starts from its tag (issue #1466)."""
     with entered(session, sanitize_text(existing.name) if existing is not None else "Create message board"):
         current: dict[str, Board | None] = {"board": existing}
         own_fingerprint = link_context.node_identity.fingerprint if link_context is not None else None
@@ -1316,7 +1333,10 @@ async def _board_screen(
 
         async def _move(board: Board, offset: int) -> bool:
             # The first cannot go up nor the last down; the bar never offers them.
-            await lane.run(move_board, board, offset, moved_by=actor)
+            try:
+                await lane.run(move_board, board, offset, moved_by=actor)
+            except BoardError as exc:
+                _announce_line(session, colored(f"Not moved: {exc}.", fg_color=ERROR_COLOR))
             return False
 
         async def _remove(board: Board) -> bool:
@@ -1373,7 +1393,7 @@ async def _board_screen(
         async def refresh() -> DetailState:
             board = current["board"]
             if board is None:
-                return DetailState(draft=_board_draft(None))
+                return DetailState(draft={**_board_draft(None), "name": initial_name})
 
             def _load(db: Database):
                 fresh = next((b for b in list_boards(db) if b.id == board.id), board)
@@ -1394,7 +1414,7 @@ async def _board_screen(
                 activity = "no posts yet"
             else:
                 display_format, display_timezone = await lane.run(resolve_display_preferences)
-                activity = "last post " + format_for_display(
+                activity = "last post " + content_date_for_display(
                     last_post_at, override_format=display_format, override_timezone=display_timezone,
                 )
             linked = await lane.run(is_board_linked, board) if link_context is not None else False
@@ -1413,6 +1433,7 @@ async def _board_screen(
             # Design doc §6.8: a board is local, Linked or FTN, never two, so a
             # Linked board shows no FTN section and offers no [E]cho.
             ftn_networks = [] if linked else await lane.run(list_networks)
+            carries_echo = bool(ftn_networks) and await lane.run(board_area, board) is not None
             if ftn_networks:
                 ftn_rows = await lane.run(board_echo_rows, board)
                 after = (after + "\r\n" if after else "") + _sections_text(
@@ -1445,6 +1466,11 @@ async def _board_screen(
                 actions.append(DetailAction(
                     "e", menu_key("E", "cho (FTN)"), _act(lambda b: board_echo_action(session, lane, actor, b)),
                     brief="Carry an FTN echo area here"))
+            if carries_echo:
+                # Issue #1474: the board's own Origin line, else the network's.
+                actions.append(DetailAction(
+                    "o", menu_key("O", "rigin (FTN)"), _act(lambda b: board_origin_action(session, lane, actor, b)),
+                    brief="This board's own Origin line"))
             return DetailState(
                 draft={**_board_draft(board), **labels},
                 title=sanitize_text(board.name),
@@ -1505,6 +1531,12 @@ async def _list_boards_screen(
             columns=_BOARD_COLUMNS,
             column_values_of=lambda b: _board_columns(b, effective[b.id], counts[b.id], b.board_id in to_review),
             title="Message boards", own=True,
+            help_about=(
+                "Every board in callers' order: the read and write level in force, inherited ones "
+                'included; moderated, pinned, or carried and not yet looked at (to review); posts, +N '
+                'waiting for approval. Gates: 18+ an age, name a verified name, name+ one shown. Pick one '
+                'to open its screen.'
+            ),
             empty_message="No message boards yet.",
             start_stable_id=reopen_at,
             linked_of=lambda b, linked=linked_boards: b.id in linked,  # issue #1104
@@ -1605,7 +1637,11 @@ def _link_board_field_specs(
             render=lambda d: _optional_int_label(d.get("default_min_read_level")),
             prompt=_optional_int_field("default_min_read_level", "Recommended minimum read level"),
             brief="Sent to peers as a default",
-            help="Recommends a minimum read level to peers that don't set their own. 'none' sends no recommendation.",
+            help=(
+                "The read level a node that starts carrying this board gives its copy; its SysOp can "
+                "change it there. Signed into the board's Link record on Save, so it cannot be changed "
+                "afterwards. 'none': no recommendation, so their copy starts open to every level."
+            ),
         ),
         FieldSpec(
             key="default_min_write_level",
@@ -1613,7 +1649,10 @@ def _link_board_field_specs(
             render=lambda d: _optional_int_label(d.get("default_min_write_level")),
             prompt=_optional_int_field("default_min_write_level", "Recommended minimum write level"),
             brief="Sent to peers as a default",
-            help="Recommends a minimum write level to peers that don't set their own. 'none' sends no recommendation.",
+            help=(
+                "The write level a carrying node's copy starts with; fixed on Save, like every field "
+                "here. 'none': no recommendation, open to every level."
+            ),
         ),
         FieldSpec(
             key="default_moderated",
@@ -1622,7 +1661,7 @@ def _link_board_field_specs(
             prompt=choice_field("default_moderated", _LINK_RECOMMENDATION_VALUES),
             step=choice_step("default_moderated", _LINK_RECOMMENDATION_VALUES),
             brief="Sent to peers as a default",
-            help="Recommends whether posts should need approval, to peers that don't set their own.",
+            help="Whether a carrying node's copy starts moderated. Fixed on Save. No recommendation: unmoderated.",
         ),
         FieldSpec(
             key="default_max_post_age_days",
@@ -1630,7 +1669,10 @@ def _link_board_field_specs(
             render=lambda d: _optional_int_label(d.get("default_max_post_age_days"), none_word="no recommendation"),
             prompt=_optional_int_field("default_max_post_age_days", "Recommended max post age in days"),
             brief="Sent to peers as a default",
-            help="Recommends auto-purging posts older than N days, to peers that don't set their own.",
+            help=(
+                "The max post age a carrying node's copy starts with. Fixed on Save. No recommendation: "
+                "their copy keeps every post."
+            ),
         ),
         FieldSpec(
             key="default_min_age",
@@ -1638,7 +1680,7 @@ def _link_board_field_specs(
             render=lambda d: _optional_int_label(d.get("default_min_age")),
             prompt=_min_age_field("default_min_age"),
             brief="Sent to peers as a default",
-            help="Recommends a minimum caller age to peers that don't set their own.",
+            help="The minimum age a carrying node's copy starts with. Fixed on Save. 'none': no age gate.",
         ),
         FieldSpec(
             key="default_name_requirement",
@@ -1647,7 +1689,7 @@ def _link_board_field_specs(
             prompt=_name_requirement_field("default_name_requirement"),
             step=_name_requirement_step("default_name_requirement"),
             brief="Sent to peers as a default",
-            help=_NAME_REQUIREMENT_HELP + " Recommended to peers that don't set their own.",
+            help="The name requirement a carrying node's copy starts with. Fixed on Save. " + _NAME_REQUIREMENT_HELP,
         ),
         FieldSpec(
             key="forked_from", label="Fork of",
@@ -2087,8 +2129,10 @@ async def _generic_category_screen(
             elif choice == HELP_KEY:
                 await show_menu_help(
                     session, f"{title} help", _GENERIC_CATEGORY_MENU,
-                    about="Categories group the items of one kind into folders callers browse, at most two "
-                          "levels deep. Pick one from the list to rename, move or remove it.",
+                    about="Folders that group this kind in the callers' lists, at most two levels deep; "
+                          "put an item in one with its own Category field. List opens a category to "
+                          "rename it, change its parent, move it up or down among its siblings, or "
+                          "remove it. Changes show in the callers' lists at once.",
                     header_color=header_color, unicode_style=unicode_style,
                 )
                 await _draw_generic_category_menu(session, title, description_level, redraw_in_place, unicode_style, collapsed, header_color)
@@ -2281,6 +2325,10 @@ async def _list_categories_screen(
             ),
             title=title, own=True,
             empty_message="No categories yet.",
+            help_about=(
+                "This kind's categories, each sub-category under its parent. Pick one to rename it, "
+                'change its parent, move it among its siblings or remove it.'
+            ),
             start_stable_id=reopen_at,
             redraw_in_place=await lane.run(redraw_in_place_enabled, actor),
             unicode_style=await lane.run(unicode_style_enabled, actor),
@@ -2386,9 +2434,9 @@ async def _category_screen(
 
 async def _pick_moderator_scope(
     session: Session, lane: DatabaseLane, *, redraw_in_place: bool, unicode_style: bool, collapsed: bool
-) -> tuple[str, int | None, str] | None:
-    """Returns `(object_type, object_id, human label)`, or `None` if
-    backed out. `object_id=None` means a blanket grant (design doc);
+) -> tuple[str, int | None, str, str | None] | None:
+    """Returns `(object_type, object_id, human label, permanent identifier)`,
+    or `None` if backed out. `object_id=None` means a blanket grant (design doc);
     narrowing a blanket grant to one Community (design doc §16's
     Community-blanket tier) is `_grant_moderator_screen`'s own
     `[C]ommunity` field now (issue #282), not a question asked here."""
@@ -2409,8 +2457,9 @@ async def _pick_moderator_scope(
     header_color = await lane.run(effective_header_color_256)
     scope_key = await _ask_moderator_scope_key(
         session, "Scope:", scope_options, _MODERATOR_SCOPE_HELP,
-        about="What the new grant covers: one board, file area or chat channel, all of one kind, "
-              "or everything at once. Any other key cancels.",
+        about="What the new grant covers. One board, area or channel is picked next; a blanket "
+              "scope (all of one kind, or everything) also covers ones created later, and can be "
+              "narrowed to one Community on the grant screen. Any other key cancels.",
         header_color=header_color, unicode_style=unicode_style,
     )
     if scope_key == "a":
@@ -2438,7 +2487,7 @@ async def _pick_moderator_scope(
         )
         if board is None:
             return None
-        return "board", board.id, f"message board {board.name!r}"
+        return "board", board.id, f"message board {board.name!r}", board.board_id
     elif scope_key == "f":
         area = await pick_item(
             session, await lane.run(list_file_areas, order_by="alphabetical"),
@@ -2449,7 +2498,7 @@ async def _pick_moderator_scope(
         )
         if area is None:
             return None
-        return "file_area", area.id, f"file area {area.name!r}"
+        return "file_area", area.id, f"file area {area.name!r}", area.area_id
     elif scope_key == "c":
         channel = await pick_item(
             session, await lane.run(list_channels),
@@ -2460,7 +2509,7 @@ async def _pick_moderator_scope(
         )
         if channel is None:
             return None
-        return "channel", channel.id, f"chat channel {channel.name!r}"
+        return "channel", channel.id, f"chat channel {channel.name!r}", channel.channel_id
     elif scope_key == "all_boards":
         object_type, label = "board", "all message boards (blanket)"
     elif scope_key == "all_areas":
@@ -2473,7 +2522,7 @@ async def _pick_moderator_scope(
     else:
         _announce_line(session, colored("Not a valid scope.", fg_color=MUTED_COLOR))
         return None
-    return object_type, None, label
+    return object_type, None, label, None
 
 
 async def _ask_moderator_scope_key(
@@ -2585,7 +2634,7 @@ async def _grant_moderator_screen(session: Session, lane: DatabaseLane, actor: U
     header_color = await lane.run(effective_header_color_256)
 
     draft: dict = {
-        "user": None, "object_type": None, "object_id": None, "label": None,
+        "user": None, "object_type": None, "object_id": None, "object_key": None, "label": None,
         "community": None, "preset": "full",
     }
 
@@ -2606,7 +2655,7 @@ async def _grant_moderator_screen(session: Session, lane: DatabaseLane, actor: U
         )
         if scope is None:
             return
-        draft["object_type"], draft["object_id"], draft["label"] = scope
+        draft["object_type"], draft["object_id"], draft["label"], draft["object_key"] = scope
         if draft["object_id"] is not None:
             draft["community"] = None  # a specific object already belongs to its own Community
 
@@ -2655,8 +2704,8 @@ async def _grant_moderator_screen(session: Session, lane: DatabaseLane, actor: U
             prompt=_scope_prompt,
             brief="One resource, or all of one kind",
             help=(
-                "A specific message board, file area, or chat channel -- or a blanket grant across "
-                "every board, every area, or every channel on this node."
+                "One message board, file area or chat channel; or a blanket grant over every board, "
+                "every area, every channel, or all three, including ones created later."
             ),
         ),
         FieldSpec(
@@ -2665,7 +2714,7 @@ async def _grant_moderator_screen(session: Session, lane: DatabaseLane, actor: U
             prompt=_community_prompt,
             brief="Narrow the grant to one Community",
             help=(
-                "For a blanket grant only: limit it to the boards/areas/channels of one Community "
+                "For a blanket grant only: limit it to what belongs to one Community, now or later, "
                 "instead of the whole node."
             ),
         ),
@@ -2682,7 +2731,8 @@ async def _grant_moderator_screen(session: Session, lane: DatabaseLane, actor: U
                 "moderation: they let the holder past the minimum level of whatever the scope "
                 "covers -- one board or area, or every one under a blanket scope -- such as "
                 "posting on an announcements board with write level 255. Age and "
-                "verified-name requirements still apply."
+                "verified-name requirements still apply. A grant works at once; moderators, "
+                "unlike access holders, are listed under Operators."
             ),
         ),
     ]
@@ -2696,6 +2746,10 @@ async def _grant_moderator_screen(session: Session, lane: DatabaseLane, actor: U
         label = draft["label"]
         if community is not None:
             label = f"{label} scoped to Community {community.name!r}"
+        # What was picked, however long ago: refused if it is gone by now.
+        in_community = {} if community is None else {
+            "community_id": community.id, "community_key": permanent_id("community", community),
+        }
         # Access presets make nobody a moderator, so nobody joins Operators.
         staff_list_note = "" if draft["preset"] in _ACCESS_PRESETS else " Members see moderators under Operators."
         if draft["object_type"] == _EVERYWHERE:
@@ -2705,7 +2759,7 @@ async def _grant_moderator_screen(session: Session, lane: DatabaseLane, actor: U
                 draft["user"],
                 board_permissions=_moderator_preset_permissions("board", draft["preset"]),
                 channel_permissions=_moderator_preset_permissions("channel", draft["preset"]),
-                granted_by=actor, community_id=community.id if community is not None else None,
+                granted_by=actor, **in_community,
             )
             _announce_line(
                 session, f"Granted {preset_label} on {label} to {draft['user'].username!r}.{staff_list_note}",
@@ -2716,7 +2770,7 @@ async def _grant_moderator_screen(session: Session, lane: DatabaseLane, actor: U
             grant_permissions,
             draft["user"], object_type=draft["object_type"], object_id=draft["object_id"],
             permissions=_moderator_preset_permissions(draft["object_type"], draft["preset"]),
-            granted_by=actor, community_id=community.id if community is not None else None,
+            granted_by=actor, object_key=draft["object_key"], **in_community,
         )
         _announce_line(
             session, f"Granted {preset_label} on {label} to {draft['user'].username!r}.{staff_list_note}",
@@ -2794,6 +2848,10 @@ async def _revoke_moderator_screen(session: Session, lane: DatabaseLane, actor: 
         session, grants,
         name_of=_grant_label, stable_id_of=lambda g: g.id, description_of=_grant_description,
         title=f"{target.username}'s moderator grants", empty_message="No grants.",
+        help_about=(
+            'Every grant this account holds and what it allows. Picking one asks, then revokes it; '
+            'the account loses that access or moderation at once.'
+        ),
         redraw_in_place=redraw_in_place, unicode_style=unicode_style, collapsed=collapsed,
         accent_color=accent_color, header_color=header_color,
     )
@@ -2810,4 +2868,5 @@ async def _revoke_moderator_screen(session: Session, lane: DatabaseLane, actor: 
         target, object_type=selected.object_type, object_id=selected.object_id,
         permissions=permission_enum(selected.permissions), revoked_by=actor, community_id=selected.community_id,
     )
+    await recheck_visits(lane)  # the grant may have been what let them in (issue #1625)
     _announce_line(session, f"Revoked the grant on {label} from {target.username!r}.")

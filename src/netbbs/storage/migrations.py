@@ -4934,4 +4934,902 @@ MIGRATIONS = [
         );
         """,
     ),
+    Migration(
+        description=(
+            "Issue #1453 (design doc §5.5: verified names are frozen when a record is written): what a "
+            "record written in a resource that displays verified names was shown under then. "
+            "`posts.author_shown_name` is the primary name (a local author's display name or "
+            "username, a carried post's `user@<node>` label) and `posts.author_verified_name` the "
+            "attested real name, if any; `files.uploader_shown_name`/`uploader_verified_name` the "
+            "same for an upload; `channel_messages.author_verified_name` the attested name on a "
+            "chat line, whose alias stays live. NULL shown name: written where names were not "
+            "displayed, shown under its plain label. Backfilled on boards, file areas and channels "
+            "that display names now (own requirement, else their Community's): the primary name "
+            "is the author's current one, which is what such a record showed before; the "
+            "attested name is kept only where the author's current attestation is no newer than "
+            "the record (a carried post: the accepted remote attestation, by its issue time), "
+            "else none. An edit, withdrawal or tombstone carries its post's root values."
+        ),
+        sql="""
+        ALTER TABLE posts ADD COLUMN author_shown_name TEXT;
+        ALTER TABLE posts ADD COLUMN author_verified_name TEXT;
+        ALTER TABLE files ADD COLUMN uploader_shown_name TEXT;
+        ALTER TABLE files ADD COLUMN uploader_verified_name TEXT;
+        ALTER TABLE channel_messages ADD COLUMN author_verified_name TEXT;
+
+        UPDATE posts SET
+            author_shown_name = COALESCE(
+                (SELECT NULLIF(pref.value, '') FROM user_preferences pref
+                 WHERE pref.user_id = posts.author_user_id AND pref.key = 'display_name'),
+                (SELECT u.username FROM users u WHERE u.id = posts.author_user_id)
+            ),
+            author_verified_name = (
+                SELECT a.attested_value FROM user_attestations a
+                WHERE a.subject_user_id = posts.author_user_id AND a.attribute = 'name'
+                  AND a.created_at <= posts.created_at
+            )
+        WHERE post_id = root_post_id
+          AND author_user_id IN (SELECT id FROM users)
+          AND board_id IN (
+              SELECT b.id FROM boards b
+              WHERE COALESCE(
+                  b.name_requirement,
+                  (SELECT c.default_name_requirement FROM communities c WHERE c.id = b.community_id)
+              ) = 'verified_and_displayed'
+          );
+
+        UPDATE posts SET
+            author_shown_name = author_label,
+            author_verified_name = (
+                SELECT r.attested_value
+                FROM link_remote_attestation_effective e
+                JOIN link_remote_attestations r ON r.content_id = e.attestation_content_id
+                WHERE e.subject_id = netbbs_link_user_subject_id(posts.author_label)
+                  AND e.attribute = 'name' AND e.accepted = 1 AND r.revoked_at IS NULL
+                  AND r.issued_at <= posts.created_at
+            )
+        WHERE post_id = root_post_id
+          AND author_user_id IS NULL
+          AND ftn_inbound = 0
+          AND netbbs_link_user_subject_id(author_label) IS NOT NULL
+          AND board_id IN (
+              SELECT b.id FROM boards b
+              WHERE COALESCE(
+                  b.name_requirement,
+                  (SELECT c.default_name_requirement FROM communities c WHERE c.id = b.community_id)
+              ) = 'verified_and_displayed'
+          );
+
+        UPDATE posts SET (author_shown_name, author_verified_name) = (
+            SELECT root.author_shown_name, root.author_verified_name FROM posts root
+            WHERE root.post_id = posts.root_post_id AND root.board_id = posts.board_id
+        )
+        WHERE post_id <> root_post_id
+          AND EXISTS (
+              SELECT 1 FROM posts root
+              WHERE root.post_id = posts.root_post_id AND root.board_id = posts.board_id
+                AND root.author_shown_name IS NOT NULL
+          );
+
+        UPDATE files SET
+            uploader_shown_name = COALESCE(
+                (SELECT NULLIF(pref.value, '') FROM user_preferences pref
+                 WHERE pref.user_id = files.uploader_user_id AND pref.key = 'display_name'),
+                (SELECT u.username FROM users u WHERE u.id = files.uploader_user_id)
+            ),
+            uploader_verified_name = (
+                SELECT a.attested_value FROM user_attestations a
+                WHERE a.subject_user_id = files.uploader_user_id AND a.attribute = 'name'
+                  AND a.created_at <= files.created_at
+            )
+        WHERE uploader_user_id IN (SELECT id FROM users)
+          AND area_id IN (
+              SELECT f.id FROM file_areas f
+              WHERE COALESCE(
+                  f.name_requirement,
+                  (SELECT c.default_name_requirement FROM communities c WHERE c.id = f.community_id)
+              ) = 'verified_and_displayed'
+          );
+
+        UPDATE channel_messages SET
+            author_verified_name = (
+                SELECT a.attested_value FROM user_attestations a
+                WHERE a.subject_user_id = channel_messages.author_user_id AND a.attribute = 'name'
+                  AND a.created_at <= channel_messages.created_at
+            )
+        WHERE author_user_id > 0
+          AND channel_id IN (
+              SELECT ch.id FROM channels ch
+              WHERE COALESCE(
+                  ch.name_requirement,
+                  (SELECT c.default_name_requirement FROM communities c WHERE c.id = ch.community_id)
+              ) = 'verified_and_displayed'
+          );
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1463 (design doc §6.8, §16 \"Issue #1154\", Decision 6): the FTN robots' names "
+            "and FileFix's password. `ftn_networks.areafix_robot` and `filefix_robot` are the names "
+            "AreaFix and FileFix requests are addressed to, `AreaFix` and `FileFix` by default and on "
+            "upgrade. `filefix_password` is FileFix's own password; empty, as on upgrade, means the "
+            "AreaFix password is used, so nothing changes."
+        ),
+        sql="""
+        ALTER TABLE ftn_networks ADD COLUMN areafix_robot TEXT NOT NULL DEFAULT 'AreaFix';
+        ALTER TABLE ftn_networks ADD COLUMN filefix_robot TEXT NOT NULL DEFAULT 'FileFix';
+        ALTER TABLE ftn_networks ADD COLUMN filefix_password TEXT NOT NULL DEFAULT '';
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1464 (design doc §6.8, §16 Issue #1154 Decision 5): the nodelist arrives in a "
+            "file echo. Per network: `nodelist_echo` (the echo's tag), `nodelist_name` and "
+            "`nodediff_name` (the base names of the full list and of its diffs; empty = none); "
+            "for the status screen, the stored list's `nodelist_day`, `nodelist_how` (full, diff "
+            "or manual) and verified `nodelist_crc`, the last failure and `nodelist_waiting_full` "
+            "(a diff could not be applied: diffs wait for a full list). `ftn_nodelist_raw` keeps "
+            "the last list's raw text per network, so a NODEDIFF can be applied to it. A list "
+            "imported before this was imported by hand, and has no raw text kept."
+        ),
+        sql="""
+        ALTER TABLE ftn_networks ADD COLUMN nodelist_echo TEXT NOT NULL DEFAULT '';
+        ALTER TABLE ftn_networks ADD COLUMN nodelist_name TEXT NOT NULL DEFAULT '';
+        ALTER TABLE ftn_networks ADD COLUMN nodediff_name TEXT NOT NULL DEFAULT '';
+        ALTER TABLE ftn_networks ADD COLUMN nodelist_day INTEGER;
+        ALTER TABLE ftn_networks ADD COLUMN nodelist_how TEXT
+            CHECK (nodelist_how IS NULL OR nodelist_how IN ('full', 'diff', 'manual'));
+        ALTER TABLE ftn_networks ADD COLUMN nodelist_crc INTEGER;
+        ALTER TABLE ftn_networks ADD COLUMN nodelist_failure TEXT;
+        ALTER TABLE ftn_networks ADD COLUMN nodelist_failed_at TEXT;
+        ALTER TABLE ftn_networks ADD COLUMN nodelist_waiting_full INTEGER NOT NULL DEFAULT 0;
+        UPDATE ftn_networks SET nodelist_how = 'manual' WHERE nodelist_imported_at IS NOT NULL;
+        CREATE TABLE ftn_nodelist_raw (
+            network_id  INTEGER PRIMARY KEY REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            content     BLOB NOT NULL,
+            kept_at     TEXT NOT NULL
+        );
+        """,
+    ),
+    Migration(
+        description=(
+            "Issues #1462 and #1466 (design doc §6.8, §16 \"Issue #1154\"): FTN file echoes and bad "
+            "echoes. A network gets a `tic_password` (empty: every TIC is held). A file area carries "
+            "one file echo through `file_areas.ftn_network_id`/`ftn_file_echo`, unique per network, "
+            "as a board carries an echo. A file that arrived by TIC records its network, tag, origin "
+            "address and CRC-32 (`files.ftn_*`; a non-NULL `ftn_file_echo` is what `Replaces` may "
+            "match), and `ftn_replaces` keeps a moderated file's `Replaces` values until approval. "
+            "The held store tells packets, files and TICs apart (`kind`, backfilled from the "
+            "content), keeps a held file's TIC with it (`tic`), marks an unpaired half (`waiting`, "
+            "with the names it `wants`) and an unknown file echo (`bad_echo`). Echomail for an area "
+            "no board carries waits in `ftn_bad_echoes`, one message per row, and "
+            "`ftn_networks.bad_echo_dropped` counts what its bounds dropped. Nothing is mapped on "
+            "upgrade, so nothing changes until the SysOp maps an area."
+        ),
+        sql="""
+        ALTER TABLE ftn_networks ADD COLUMN tic_password TEXT NOT NULL DEFAULT '';
+        ALTER TABLE ftn_networks ADD COLUMN bad_echo_dropped INTEGER NOT NULL DEFAULT 0;
+
+        ALTER TABLE file_areas ADD COLUMN ftn_network_id INTEGER REFERENCES ftn_networks(id) ON DELETE SET NULL;
+        ALTER TABLE file_areas ADD COLUMN ftn_file_echo TEXT;
+        CREATE UNIQUE INDEX idx_file_areas_ftn_echo
+            ON file_areas(ftn_network_id, ftn_file_echo COLLATE NOCASE) WHERE ftn_network_id IS NOT NULL;
+
+        ALTER TABLE files ADD COLUMN ftn_network_id INTEGER REFERENCES ftn_networks(id) ON DELETE SET NULL;
+        ALTER TABLE files ADD COLUMN ftn_file_echo TEXT;
+        ALTER TABLE files ADD COLUMN ftn_origin TEXT;
+        ALTER TABLE files ADD COLUMN ftn_crc32 TEXT;
+        ALTER TABLE files ADD COLUMN ftn_replaces TEXT;
+        CREATE INDEX idx_files_ftn_tic ON files(area_id, filename COLLATE NOCASE) WHERE ftn_file_echo IS NOT NULL;
+
+        ALTER TABLE ftn_held_inbound ADD COLUMN kind TEXT NOT NULL DEFAULT 'packet'
+            CHECK (kind IN ('packet', 'file', 'tic'));
+        ALTER TABLE ftn_held_inbound ADD COLUMN tic BLOB;
+        ALTER TABLE ftn_held_inbound ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE ftn_held_inbound ADD COLUMN wants TEXT;
+        ALTER TABLE ftn_held_inbound ADD COLUMN bad_echo TEXT;
+        UPDATE ftn_held_inbound SET kind = 'tic' WHERE lower(file_name) LIKE '%.tic';
+        UPDATE ftn_held_inbound SET kind = 'file'
+         WHERE kind = 'packet' AND NOT (length(content) >= 20 AND substr(content, 19, 2) = X'0200');
+
+        CREATE TABLE ftn_bad_echoes (
+            id              INTEGER PRIMARY KEY,
+            network_id      INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            tag             TEXT NOT NULL COLLATE NOCASE,
+            remote_address  TEXT NOT NULL,
+            packet          BLOB NOT NULL,
+            received_at     TEXT NOT NULL
+        );
+        CREATE INDEX idx_ftn_bad_echoes_tag ON ftn_bad_echoes(network_id, tag, id);
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1474 (design doc §6.8, §16 \"Issue #1154\", Decision 10): a board carrying an "
+            "FTN echo can have its own Origin line text, `boards.ftn_origin_text`. Empty, the default "
+            "for every board on upgrade, uses the network's Origin, so nothing changes until the "
+            "SysOp sets one."
+        ),
+        sql="""
+        ALTER TABLE boards ADD COLUMN ftn_origin_text TEXT NOT NULL DEFAULT '';
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1468: BinkP over TLS for calls out. `ftn_networks.uplink_tls` says how a "
+            "network's uplink is called: '' plain, 'pin' over TLS with the hub's certificate "
+            "pinned on first use, 'ca' over TLS checked against the system's certificate "
+            "authorities and the host name. `uplink_tls_pin` holds the pinned certificate's "
+            "SHA-256 in hex. Every network stays plain on upgrade."
+        ),
+        sql="""
+        ALTER TABLE ftn_networks ADD COLUMN uplink_tls TEXT NOT NULL DEFAULT ''
+            CHECK (uplink_tls IN ('', 'pin', 'ca'));
+        ALTER TABLE ftn_networks ADD COLUMN uplink_tls_pin TEXT NOT NULL DEFAULT '';
+        """,
+    ),
+    Migration(
+        description=(
+            "Issues #1470, #1471 and #1472 (design doc §6.8, §16 \"Issue #1154\", Decisions 12 and 26): "
+            "netmail extras. A network bounces netmail no account can take (`bounce_unknown`, on by "
+            "default and on upgrade: Decision 26 amends #166 Decision 7) and names the file area "
+            "inbound file attaches are stored in (`attach_area_id`; NULL, as on upgrade, holds them). "
+            "A queued message has a flavour (`normal`, `crash` or `hold`; every existing row is "
+            "normal) and counts its failed `attempts`. `ftn_outbound_files` is the general queue of "
+            "files waiting for a session with one node -- a netmail's attaches now, file requests "
+            "and hatched TIC files later -- each a file area entry (`file_id`) or a file on disk "
+            "(`path`), with what happens to a spooled file once it is sent. A row is deleted once "
+            "sent. `ftn_attach_waits` remembers a delivered netmail's attached file names until the "
+            "files arrive. `give_held_unproven` (off by default and on upgrade) lets a caller that "
+            "only presents a node's address, without a password, collect that node's held mail. No "
+            "foreign key points at `file_areas` or `mail_messages`, which later migrations may "
+            "rebuild: a gone area or letter is checked where it is used."
+        ),
+        sql="""
+        ALTER TABLE ftn_networks ADD COLUMN bounce_unknown INTEGER NOT NULL DEFAULT 1;
+        ALTER TABLE ftn_networks ADD COLUMN attach_area_id INTEGER;
+        ALTER TABLE ftn_networks ADD COLUMN give_held_unproven INTEGER NOT NULL DEFAULT 0;
+
+        ALTER TABLE ftn_outbound ADD COLUMN flavour TEXT NOT NULL DEFAULT 'normal'
+            CHECK (flavour IN ('normal', 'crash', 'hold'));
+        ALTER TABLE ftn_outbound ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0;
+
+        CREATE TABLE ftn_outbound_files (
+            id              INTEGER PRIMARY KEY,
+            network_id      INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            destination     TEXT NOT NULL,
+            route           TEXT NOT NULL DEFAULT 'uplink' CHECK (route IN ('uplink', 'direct')),
+            flavour         TEXT NOT NULL DEFAULT 'normal' CHECK (flavour IN ('normal', 'crash', 'hold')),
+            file_id         TEXT,
+            path            TEXT,
+            send_name       TEXT NOT NULL,
+            size_bytes      INTEGER NOT NULL,
+            after_sent      TEXT NOT NULL DEFAULT 'keep' CHECK (after_sent IN ('keep', 'kill', 'truncate')),
+            reference_kind  TEXT NOT NULL,
+            reference_id    TEXT NOT NULL,
+            attempts        INTEGER NOT NULL DEFAULT 0,
+            created_at      TEXT NOT NULL,
+            CHECK ((file_id IS NULL) <> (path IS NULL)),
+            CHECK (file_id IS NULL OR after_sent = 'keep')
+        );
+        CREATE INDEX idx_ftn_outbound_files_route ON ftn_outbound_files(network_id, route, destination);
+        CREATE INDEX idx_ftn_outbound_files_reference ON ftn_outbound_files(reference_kind, reference_id);
+
+        CREATE TABLE ftn_attach_waits (
+            id              INTEGER PRIMARY KEY,
+            network_id      INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            mail_id         INTEGER NOT NULL,
+            file_key        TEXT NOT NULL,
+            file_name       TEXT NOT NULL,
+            sender_label    TEXT NOT NULL,
+            origin          TEXT NOT NULL,
+            created_at      TEXT NOT NULL
+        );
+        CREATE INDEX idx_ftn_attach_waits_key ON ftn_attach_waits(network_id, file_key);
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1477 (design doc §6.8, §16 \"Issue #1154\", Decision 16): optional outbound mail "
+            "bundles. A network may send its packets as one ZIP bundle per session, named for the day "
+            "of the week (FTS-5005), instead of a bare packet: `bundle_outgoing` is `off` (the default, "
+            "and on upgrade: bare packets work with every hub) or `zip`. `bundle_sequence` is the "
+            "bundle name's last character (0-9 then a-z), moved on for each bundle so two sessions in "
+            "a day don't send the same name."
+        ),
+        sql="""
+        ALTER TABLE ftn_networks ADD COLUMN bundle_outgoing TEXT NOT NULL DEFAULT 'off'
+            CHECK (bundle_outgoing IN ('off', 'zip'));
+        ALTER TABLE ftn_networks ADD COLUMN bundle_sequence INTEGER NOT NULL DEFAULT 0;
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1476 (design doc §6.8, §16 \"Issue #1154\", Decision 14): TIC hatching. "
+            "`ftn_hatches` records each file this node hatched into a file echo -- the file "
+            "(`file_id`, the content id), its network, area and tag, the names it went under, its "
+            "CRC-32 and size, who hatched it (NULL for an automatic hatch) and the Replaces values "
+            "a deliberate second hatch carried -- so a file is hatched once unless the SysOp hatches "
+            "it again on purpose. A file area hatches its approved uploads automatically when "
+            "`file_areas.ftn_auto_hatch` is set: off by default and on upgrade. No foreign key "
+            "points at `files` or `file_areas`, which later migrations may rebuild."
+        ),
+        sql="""
+        ALTER TABLE file_areas ADD COLUMN ftn_auto_hatch INTEGER NOT NULL DEFAULT 0;
+
+        CREATE TABLE ftn_hatches (
+            id              INTEGER PRIMARY KEY,
+            network_id      INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            file_id         TEXT NOT NULL,
+            area_id         INTEGER NOT NULL,
+            tag             TEXT NOT NULL,
+            file_name       TEXT NOT NULL,
+            send_name       TEXT NOT NULL,
+            tic_name        TEXT NOT NULL,
+            crc32           TEXT NOT NULL,
+            size_bytes      INTEGER NOT NULL,
+            replaces        TEXT,
+            automatic       INTEGER NOT NULL DEFAULT 0,
+            hatched_by      INTEGER,
+            hatched_at      TEXT NOT NULL
+        );
+        CREATE INDEX idx_ftn_hatches_file ON ftn_hatches(file_id, network_id);
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1475 (design doc §6.8, §16 \"Issue #1154\", Decision 13): FTN file requests. "
+            "`ftn_freq_settings` holds a network's answering settings -- off by default, and with no "
+            "row a network answers nothing -- with who may request (secure links only, or anyone), "
+            "the per-session and per-node-per-day limits and the files behind the ABOUT and NODELIST "
+            "magic names. `ftn_freq_areas` lists the file areas the SysOp offers to file requests, "
+            "by their content-addressed `area_id`, never the reusable row id; no foreign key points "
+            "at `file_areas`, which later migrations may rebuild, so a gone area is checked where it "
+            "is used. `ftn_freq_requests` records every request made (`out`) and every request "
+            "received (`in`), answered or refused, for the daily limits and the status screen. "
+            "`ftn_held_inbound.requested` marks a held file that answers a request made here: it "
+            "waits for a TIC like any file but never expires (0 for every item on upgrade)."
+        ),
+        sql="""
+        CREATE TABLE ftn_freq_settings (
+            network_id      INTEGER PRIMARY KEY REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            answer          INTEGER NOT NULL DEFAULT 0,
+            secure_only     INTEGER NOT NULL DEFAULT 1,
+            session_files   INTEGER NOT NULL DEFAULT 10,
+            session_bytes   INTEGER NOT NULL DEFAULT 52428800,
+            day_files       INTEGER NOT NULL DEFAULT 25,
+            day_bytes       INTEGER NOT NULL DEFAULT 104857600,
+            about_path      TEXT NOT NULL DEFAULT '',
+            serve_nodelist  INTEGER NOT NULL DEFAULT 1,
+            nodelist_path   TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE ftn_freq_areas (
+            area_id         TEXT PRIMARY KEY,
+            offered_at      TEXT NOT NULL
+        );
+
+        CREATE TABLE ftn_freq_requests (
+            id              INTEGER PRIMARY KEY,
+            network_id      INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            direction       TEXT NOT NULL CHECK (direction IN ('in', 'out')),
+            node            TEXT NOT NULL,
+            names           TEXT NOT NULL,
+            secure          INTEGER NOT NULL DEFAULT 0,
+            send_name       TEXT,
+            outcome         TEXT NOT NULL DEFAULT '',
+            files           INTEGER NOT NULL DEFAULT 0,
+            bytes           INTEGER NOT NULL DEFAULT 0,
+            created_at      TEXT NOT NULL
+        );
+        CREATE INDEX idx_ftn_freq_requests_node ON ftn_freq_requests(network_id, direction, node, created_at);
+
+        ALTER TABLE ftn_held_inbound ADD COLUMN requested INTEGER NOT NULL DEFAULT 0;
+        """,
+    ),
+    Migration(
+        description=(
+            "Issues #1478 and #1479 (design doc §6.8, §16 \"Issue #1154\", Decisions 15 and 17): points "
+            "and downlinks. `ftn_links` holds the systems a network's SysOp adds under this node: a "
+            "`point` (this node's address with a point number) or a `downlink` (a node this node "
+            "feeds), each with a session password every session must prove, optional packet, AreaFix, "
+            "FileFix and TIC passwords, whether this node calls it (`poll`, a downlink with a host) or "
+            "holds its mail until it calls (`hold`), its bundle preference, its status (`active`, "
+            "`paused` by its own AreaFix request, `disabled` by the SysOp) and its last call. "
+            "`ftn_link_areas` is the echoes and file echoes each link carries, for the echomail "
+            "fan-out, AreaFix/FileFix server and TIC forwarding that build on these records. A queued "
+            "message or file for a link names it in `link_id` and goes only in a session that link's "
+            "password proved. `ftn_point_waiting` keeps a point's echomail for the uplink while its "
+            "post waits for a moderator. Nothing is configured on upgrade, so nothing changes."
+        ),
+        sql="""
+        CREATE TABLE ftn_links (
+            id                 INTEGER PRIMARY KEY,
+            network_id         INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            kind               TEXT NOT NULL CHECK (kind IN ('point', 'downlink')),
+            address            TEXT NOT NULL,
+            name               TEXT NOT NULL DEFAULT '',
+            session_password   TEXT NOT NULL,
+            packet_password    TEXT NOT NULL DEFAULT '',
+            areafix_password   TEXT NOT NULL DEFAULT '',
+            filefix_password   TEXT NOT NULL DEFAULT '',
+            tic_password       TEXT NOT NULL DEFAULT '',
+            flavour            TEXT NOT NULL DEFAULT 'hold' CHECK (flavour IN ('hold', 'poll')),
+            host               TEXT NOT NULL DEFAULT '',
+            port               INTEGER NOT NULL DEFAULT 24554 CHECK (port BETWEEN 1 AND 65535),
+            bundle             TEXT NOT NULL DEFAULT 'off' CHECK (bundle IN ('off', 'zip')),
+            bundle_sequence    INTEGER NOT NULL DEFAULT 0,
+            status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'disabled')),
+            last_call_at       TEXT,
+            last_call_outcome  TEXT NOT NULL DEFAULT '',
+            created_at         TEXT NOT NULL,
+            UNIQUE (network_id, address)
+        );
+
+        CREATE TABLE ftn_link_areas (
+            link_id     INTEGER NOT NULL REFERENCES ftn_links(id) ON DELETE CASCADE,
+            kind        TEXT NOT NULL CHECK (kind IN ('echo', 'file')),
+            tag         TEXT NOT NULL COLLATE NOCASE,
+            mode        TEXT NOT NULL DEFAULT 'rw' CHECK (mode IN ('rw', 'read')),
+            created_at  TEXT NOT NULL,
+            PRIMARY KEY (link_id, kind, tag)
+        );
+        CREATE INDEX idx_ftn_link_areas_tag ON ftn_link_areas(kind, tag);
+
+        ALTER TABLE ftn_outbound ADD COLUMN link_id INTEGER REFERENCES ftn_links(id) ON DELETE CASCADE;
+        ALTER TABLE ftn_outbound_files ADD COLUMN link_id INTEGER REFERENCES ftn_links(id) ON DELETE CASCADE;
+        CREATE INDEX idx_ftn_outbound_link ON ftn_outbound(link_id, status) WHERE link_id IS NOT NULL;
+        CREATE INDEX idx_ftn_outbound_files_link ON ftn_outbound_files(link_id) WHERE link_id IS NOT NULL;
+
+        CREATE TABLE ftn_point_waiting (
+            post_id     TEXT PRIMARY KEY,
+            network_id  INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            link_id     INTEGER REFERENCES ftn_links(id) ON DELETE SET NULL,
+            packed      BLOB NOT NULL,
+            created_at  TEXT NOT NULL
+        );
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1389 (design doc §6.10, §16 \"Issue #1154\", Decisions 21-23): QWK offline mail "
+            "for callers. `qwk_conferences` gives each board a caller has taken in a packet a "
+            "conference number that stays theirs (0, their mail, has no row), keyed by the board's "
+            "content id so a reused `boards.id` never inherits it, with the caller's choice: "
+            "`follow` (in packets while followed), `add` or `remove`. `qwk_sent` lists the posts "
+            "and letters a packet carried that are not marked read yet; the next reply packet or "
+            "[M]ark read marks them and empties it. `qwk_rep_seen` remembers what each reply packet "
+            "posted, by digest, so the same packet uploaded twice posts once. No foreign key points "
+            "at `boards`, `posts` or `mail_messages`, which migrations rebuild: a gone row is "
+            "checked where it is used. Empty on upgrade."
+        ),
+        sql="""
+        CREATE TABLE qwk_conferences (
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            number      INTEGER NOT NULL CHECK (number BETWEEN 1 AND 65535),
+            board_key   TEXT NOT NULL,
+            choice      TEXT NOT NULL DEFAULT 'follow' CHECK (choice IN ('follow', 'add', 'remove')),
+            PRIMARY KEY (user_id, number),
+            UNIQUE (user_id, board_key)
+        );
+
+        CREATE TABLE qwk_sent (
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind        TEXT NOT NULL CHECK (kind IN ('post', 'mail')),
+            ref_id      INTEGER NOT NULL,
+            ref_key     TEXT NOT NULL,
+            sent_at     TEXT NOT NULL,
+            PRIMARY KEY (user_id, kind, ref_id)
+        );
+
+        CREATE TABLE qwk_rep_seen (
+            user_id     INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            digest      TEXT NOT NULL,
+            seen_at     TEXT NOT NULL,
+            PRIMARY KEY (user_id, digest)
+        );
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1480 (design doc §6.8, §16 \"Issue #1154\", Decision 18): publishing a pointlist "
+            "(FTS-5002, Boss format) of this node's points and a nodelist segment (FTS-5000) for the net "
+            "it coordinates. `ftn_publish_settings` holds a network's publishing settings -- which lists "
+            "are on (both off by default, and with no row nothing is published), their base file names "
+            "and the file echoes they are hatched into, the segment's Host line, the folder, whether a "
+            "ZIP is written, the schedule -- and what was last published: day, CRC-16 and file per list, "
+            "and the last failure. `ftn_publish_points` holds a point's pointlist line beside its "
+            "`ftn_links` record, so the link table is not changed. `ftn_segment_nodes` holds the "
+            "segment's node lines, which the SysOp maintains. Nothing is configured on upgrade."
+        ),
+        sql="""
+        CREATE TABLE ftn_publish_settings (
+            network_id          INTEGER PRIMARY KEY REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            pointlist_on        INTEGER NOT NULL DEFAULT 0,
+            pointlist_name      TEXT NOT NULL DEFAULT 'POINTS',
+            pointlist_echo      TEXT NOT NULL DEFAULT '',
+            segment_on          INTEGER NOT NULL DEFAULT 0,
+            segment_name        TEXT NOT NULL DEFAULT '',
+            segment_echo        TEXT NOT NULL DEFAULT '',
+            host_name           TEXT NOT NULL DEFAULT '',
+            host_location       TEXT NOT NULL DEFAULT '',
+            host_sysop          TEXT NOT NULL DEFAULT '',
+            host_phone          TEXT NOT NULL DEFAULT '-Unpublished-',
+            host_speed          TEXT NOT NULL DEFAULT '300',
+            host_flags          TEXT NOT NULL DEFAULT '',
+            folder              TEXT NOT NULL DEFAULT '',
+            archive             INTEGER NOT NULL DEFAULT 0,
+            schedule            TEXT NOT NULL DEFAULT 'off' CHECK (schedule IN ('off', 'daily', 'weekly')),
+            weekday             INTEGER NOT NULL DEFAULT 4 CHECK (weekday BETWEEN 0 AND 6),
+            scheduled_on        TEXT,
+            pointlist_at        TEXT,
+            pointlist_day       INTEGER,
+            pointlist_crc       INTEGER,
+            pointlist_file      TEXT NOT NULL DEFAULT '',
+            segment_at          TEXT,
+            segment_day         INTEGER,
+            segment_crc         INTEGER,
+            segment_file        TEXT NOT NULL DEFAULT '',
+            failure             TEXT NOT NULL DEFAULT '',
+            failed_at           TEXT
+        );
+
+        CREATE TABLE ftn_publish_points (
+            link_id     INTEGER PRIMARY KEY REFERENCES ftn_links(id) ON DELETE CASCADE,
+            listed      INTEGER NOT NULL DEFAULT 1,
+            name        TEXT NOT NULL DEFAULT '',
+            location    TEXT NOT NULL DEFAULT '',
+            sysop       TEXT NOT NULL DEFAULT '',
+            phone       TEXT NOT NULL DEFAULT '-Unpublished-',
+            speed       TEXT NOT NULL DEFAULT '300',
+            flags       TEXT NOT NULL DEFAULT ''
+        );
+
+        CREATE TABLE ftn_segment_nodes (
+            id          INTEGER PRIMARY KEY,
+            network_id  INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            keyword     TEXT NOT NULL DEFAULT '' CHECK (keyword IN ('', 'Pvt', 'Hold', 'Down')),
+            node        INTEGER NOT NULL CHECK (node BETWEEN 1 AND 32767),
+            name        TEXT NOT NULL,
+            location    TEXT NOT NULL,
+            sysop       TEXT NOT NULL,
+            phone       TEXT NOT NULL DEFAULT '-Unpublished-',
+            speed       TEXT NOT NULL DEFAULT '300',
+            flags       TEXT NOT NULL DEFAULT '',
+            UNIQUE (network_id, node)
+        );
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1479, the hub's second part (design doc §6.8, \"Points and downlinks\"; §16 \"Issue "
+            "#1154\", Decision 17). `ftn_link_offers` is the echoes and file echoes a network's SysOp offers "
+            "to its points and downlinks: the areas their AreaFix and FileFix requests may link. "
+            "`ftn_tic_waiting` keeps a TIC file echo's TIC while its file waits for a moderator, so the file "
+            "is forwarded to the links carrying the echo once it is approved. `ftn_attach_waits` gains the "
+            "route of a transit netmail whose attached files are forwarded with it (`forward_to`, "
+            "`forward_route`, `forward_link_id`, `forward_reference`; NULL for a letter delivered here), "
+            "and `forward_from`, the address of the session the netmail came in, the only one whose "
+            "files it claims. "
+            "`ftn_point_waiting` now keeps any link's echomail, as received, while its post waits for a "
+            "moderator. Nothing is offered on upgrade, so nothing changes."
+        ),
+        sql="""
+        CREATE TABLE ftn_link_offers (
+            network_id  INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            kind        TEXT NOT NULL CHECK (kind IN ('echo', 'file')),
+            tag         TEXT NOT NULL COLLATE NOCASE,
+            created_at  TEXT NOT NULL,
+            PRIMARY KEY (network_id, kind, tag)
+        );
+
+        CREATE TABLE ftn_tic_waiting (
+            file_id     TEXT PRIMARY KEY,
+            network_id  INTEGER NOT NULL REFERENCES ftn_networks(id) ON DELETE CASCADE,
+            from_uplink INTEGER NOT NULL DEFAULT 1,
+            link_id     INTEGER REFERENCES ftn_links(id) ON DELETE SET NULL,
+            tic         BLOB NOT NULL,
+            created_at  TEXT NOT NULL
+        );
+
+        ALTER TABLE ftn_attach_waits ADD COLUMN forward_to TEXT;
+        ALTER TABLE ftn_attach_waits ADD COLUMN forward_route TEXT;
+        ALTER TABLE ftn_attach_waits ADD COLUMN forward_link_id INTEGER;
+        ALTER TABLE ftn_attach_waits ADD COLUMN forward_reference TEXT;
+        ALTER TABLE ftn_attach_waits ADD COLUMN forward_from TEXT;
+        """,
+    ),
+    Migration(
+        description=(
+            "Issues #1481 and #1482 (design doc §6.11, §16 \"Issue #1154\", Decision 24): QWKnet, as a node "
+            "and as a hub. `qwknet_networks` holds each QWK network this node is on: the QWK ID it goes by "
+            "there, its hub's QWK ID, host, transport (FTP, FTPS, HTTP or HTTPS, the last two as "
+            "Synchronet's qnet-http speaks them) and password (`hub_id` empty: this node is the network's "
+            "top hub), the poll interval, the tagline, whether node accounts may call, and `uplink_seq`, "
+            "the last outgoing message the hub took. `qwknet_conferences` maps a conference number to one "
+            "board, by its content id, never the reusable row id: a board carries one conference of one "
+            "network, and is then neither Linked nor FTN. `qwknet_nodes` are the systems this node serves "
+            "as a hub: their QWK ID (the login), an Argon2id hash of their password, limits, the packet "
+            "built for them and not yet confirmed, and `sent_seq`; `qwknet_node_conferences` the "
+            "conferences each carries. `qwknet_outbound` numbers every message that leaves on a mapped "
+            "board -- local, from the hub, or from a node -- so each destination keeps one cursor. "
+            "`qwknet_posts` records a post's QWKnet Message-ID and the route it came by, `qwknet_seen` "
+            "the Message-IDs (or digests) already imported, and `qwknet_held` messages for unmapped "
+            "conferences and packets that could not be read, bounded. No foreign key points at "
+            "`boards` or `posts`, which migrations rebuild. Empty on upgrade, so nothing changes."
+        ),
+        sql="""
+        CREATE TABLE qwknet_networks (
+            id                 INTEGER PRIMARY KEY,
+            name               TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            our_id             TEXT NOT NULL,
+            hub_id             TEXT NOT NULL DEFAULT '',
+            transport          TEXT NOT NULL DEFAULT 'https'
+                                   CHECK (transport IN ('https', 'http', 'ftp', 'ftps')),
+            host               TEXT NOT NULL DEFAULT '',
+            port               INTEGER NOT NULL DEFAULT 0 CHECK (port BETWEEN 0 AND 65535),
+            password           TEXT NOT NULL DEFAULT '',
+            poll_minutes       INTEGER NOT NULL DEFAULT 240,
+            tagline            TEXT NOT NULL DEFAULT '',
+            enabled            INTEGER NOT NULL DEFAULT 0,
+            serve_nodes        INTEGER NOT NULL DEFAULT 0,
+            uplink_seq         INTEGER NOT NULL DEFAULT 0,
+            last_poll_at       TEXT,
+            last_poll_outcome  TEXT NOT NULL DEFAULT '',
+            created_at         TEXT NOT NULL
+        );
+
+        CREATE TABLE qwknet_conferences (
+            network_id  INTEGER NOT NULL REFERENCES qwknet_networks(id) ON DELETE CASCADE,
+            number      INTEGER NOT NULL CHECK (number BETWEEN 1 AND 65535),
+            board_key   TEXT NOT NULL UNIQUE,
+            mapped_at   TEXT NOT NULL,
+            PRIMARY KEY (network_id, number)
+        );
+
+        CREATE TABLE qwknet_nodes (
+            id               INTEGER PRIMARY KEY,
+            network_id       INTEGER NOT NULL REFERENCES qwknet_networks(id) ON DELETE CASCADE,
+            qwk_id           TEXT NOT NULL UNIQUE COLLATE NOCASE,
+            name             TEXT NOT NULL DEFAULT '',
+            password_hash    TEXT NOT NULL,
+            enabled          INTEGER NOT NULL DEFAULT 1,
+            packet_messages  INTEGER NOT NULL DEFAULT 2000,
+            rep_kib          INTEGER NOT NULL DEFAULT 4096,
+            sent_seq         INTEGER NOT NULL DEFAULT 0,
+            pending_packet   BLOB,
+            pending_seq      INTEGER,
+            pending_at       TEXT,
+            last_fetch_at    TEXT,
+            last_upload_at   TEXT,
+            last_outcome     TEXT NOT NULL DEFAULT '',
+            created_at       TEXT NOT NULL
+        );
+
+        CREATE TABLE qwknet_node_conferences (
+            node_id  INTEGER NOT NULL REFERENCES qwknet_nodes(id) ON DELETE CASCADE,
+            number   INTEGER NOT NULL,
+            PRIMARY KEY (node_id, number)
+        );
+
+        CREATE TABLE qwknet_outbound (
+            seq             INTEGER PRIMARY KEY AUTOINCREMENT,
+            network_id      INTEGER NOT NULL REFERENCES qwknet_networks(id) ON DELETE CASCADE,
+            post_id         TEXT NOT NULL,
+            number          INTEGER NOT NULL,
+            source_node_id  INTEGER,
+            from_uplink     INTEGER NOT NULL DEFAULT 0,
+            created_at      TEXT NOT NULL,
+            UNIQUE (network_id, post_id)
+        );
+
+        CREATE TABLE qwknet_posts (
+            post_id         TEXT PRIMARY KEY,
+            network_id      INTEGER NOT NULL REFERENCES qwknet_networks(id) ON DELETE CASCADE,
+            msgid           TEXT NOT NULL,
+            route           TEXT NOT NULL DEFAULT '',
+            hub_number      INTEGER,
+            source_node_id  INTEGER,
+            from_uplink     INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_qwknet_posts_msgid ON qwknet_posts(network_id, msgid);
+        CREATE INDEX idx_qwknet_posts_number ON qwknet_posts(network_id, hub_number) WHERE hub_number IS NOT NULL;
+
+        CREATE TABLE qwknet_seen (
+            network_id  INTEGER NOT NULL REFERENCES qwknet_networks(id) ON DELETE CASCADE,
+            key         TEXT NOT NULL,
+            seen_at     TEXT NOT NULL,
+            PRIMARY KEY (network_id, key)
+        );
+
+        CREATE TABLE qwknet_held (
+            id          INTEGER PRIMARY KEY,
+            network_id  INTEGER NOT NULL REFERENCES qwknet_networks(id) ON DELETE CASCADE,
+            source      TEXT NOT NULL,
+            conference  INTEGER,
+            reason      TEXT NOT NULL,
+            content     BLOB NOT NULL,
+            created_at  TEXT NOT NULL
+        );
+        CREATE INDEX idx_qwknet_held_conference ON qwknet_held(network_id, conference);
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1561: widens `door_events.type`'s CHECK to admit 'season', a game's own new "
+            "season, which names no caller and so has no `door_event_subjects` rows. SQLite "
+            "cannot change a CHECK in place, so this is the standard rebuild, with two things "
+            "kept that it would otherwise lose. `door_event_subjects` references `door_events` "
+            "with ON DELETE CASCADE, and DROP TABLE under foreign_keys=ON deletes every row "
+            "first: the subjects are copied aside and put back. And `door_events` is "
+            "AUTOINCREMENT, read by each bot's own cursor: its sqlite_sequence value is carried "
+            "over, so an id is never handed out twice. The bounding trigger goes with the old "
+            "table and is recreated."
+        ),
+        sql="""
+        CREATE TABLE door_event_subjects_kept AS SELECT event_id, position, user_id FROM door_event_subjects;
+        CREATE TABLE door_events_sequence_kept AS
+            SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'door_events'), 0) AS seq;
+        CREATE TABLE door_events_new (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            door_id     INTEGER NOT NULL REFERENCES doors(id) ON DELETE CASCADE,
+            type        TEXT NOT NULL CHECK (type IN ('rank', 'achievement', 'medal', 'capture', 'perfect', 'season')),
+            title       TEXT NOT NULL,
+            created_at  TEXT NOT NULL
+        );
+        INSERT INTO door_events_new (id, door_id, type, title, created_at)
+            SELECT id, door_id, type, title, created_at FROM door_events;
+        DROP TABLE door_events;
+        ALTER TABLE door_events_new RENAME TO door_events;
+        INSERT INTO door_event_subjects (event_id, position, user_id)
+            SELECT event_id, position, user_id FROM door_event_subjects_kept;
+        DROP TABLE door_event_subjects_kept;
+        DELETE FROM sqlite_sequence WHERE name = 'door_events';
+        INSERT INTO sqlite_sequence (name, seq)
+            SELECT 'door_events', MAX((SELECT seq FROM door_events_sequence_kept),
+                                      (SELECT COALESCE(MAX(id), 0) FROM door_events));
+        DROP TABLE door_events_sequence_kept;
+        CREATE TRIGGER door_events_bound AFTER INSERT ON door_events BEGIN
+            DELETE FROM door_events WHERE id <= NEW.id - 1024;
+        END;
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1626: clears numbers whose item is already gone. `ftn_networks.attach_area_id`, "
+            "`ftn_attach_waits.mail_id` (0 is no letter) and `moderator_grants.object_id` have no "
+            "foreign key, and SQLite gives a deleted newest row's number to the next row: left as "
+            "they are, the next file area, letter or board would inherit them. From now on "
+            "deleting an area or a letter clears its number, and a grant is stored only on "
+            "something that exists."
+        ),
+        sql="""
+        UPDATE ftn_networks SET attach_area_id = NULL
+            WHERE attach_area_id IS NOT NULL AND attach_area_id NOT IN (SELECT id FROM file_areas);
+        UPDATE ftn_attach_waits SET mail_id = 0
+            WHERE mail_id != 0 AND mail_id NOT IN (SELECT id FROM mail_messages);
+        -- A grant for all of them has no number, and NULL NOT IN an empty
+        -- table is true in SQLite.
+        DELETE FROM moderator_grants
+            WHERE object_id IS NOT NULL AND (
+                  (object_type = 'board' AND object_id NOT IN (SELECT id FROM boards))
+               OR (object_type = 'file_area' AND object_id NOT IN (SELECT id FROM file_areas))
+               OR (object_type = 'channel' AND object_id NOT IN (SELECT id FROM channels)));
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1642: a block, channel ban or mute, channel membership or moderator grant "
+            "outlives the account that placed it. The acting person's column was NOT NULL with ON "
+            "DELETE CASCADE, so deleting a SysOp unblocked everyone that SysOp had blocked. It is "
+            "now nullable with ON DELETE SET NULL, and the label beside it keeps the name. The "
+            "trigger writes the label in the deletion itself, from the name held then: every way "
+            "an account is deleted passes it, and a rename needs nothing. `channel_invitations` "
+            "stays as it is: an inviter's pending invitations do go. SQLite cannot change a "
+            "column in place, so each table is rebuilt; none of the four is a foreign-key parent "
+            "and none has a trigger, so DROP TABLE takes nothing along. Ids and indexes are kept."
+        ),
+        sql="""
+        CREATE TABLE blocklist_new (
+            id                  INTEGER PRIMARY KEY,
+            fingerprint         TEXT,
+            -- CASCADE, not SET NULL: the CHECK needs exactly one of the two,
+            -- and with the account gone nothing is left to block.
+            local_user_id       INTEGER REFERENCES users(id) ON DELETE CASCADE,
+            reason              TEXT,
+            blocked_by_user_id  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            blocked_by_label    TEXT,
+            created_at          TEXT NOT NULL,
+            CHECK ((fingerprint IS NOT NULL) != (local_user_id IS NOT NULL))
+        );
+        INSERT INTO blocklist_new (id, fingerprint, local_user_id, reason, blocked_by_user_id, created_at)
+            SELECT id, fingerprint, local_user_id, reason, blocked_by_user_id, created_at FROM blocklist;
+        DROP TABLE blocklist;
+        ALTER TABLE blocklist_new RENAME TO blocklist;
+        CREATE UNIQUE INDEX idx_blocklist_fingerprint
+            ON blocklist(fingerprint) WHERE fingerprint IS NOT NULL;
+        CREATE UNIQUE INDEX idx_blocklist_local_user_id
+            ON blocklist(local_user_id) WHERE local_user_id IS NOT NULL;
+
+        CREATE TABLE channel_restrictions_new (
+            id                   INTEGER PRIMARY KEY,
+            channel_id           INTEGER NOT NULL REFERENCES channels(id),
+            user_id              INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            kind                 TEXT NOT NULL CHECK (kind IN ('mute', 'ban')),
+            expires_at           TEXT,
+            imposed_by_user_id   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            imposed_by_label     TEXT,
+            reason               TEXT,
+            created_at           TEXT NOT NULL,
+            UNIQUE (channel_id, user_id, kind)
+        );
+        INSERT INTO channel_restrictions_new
+            (id, channel_id, user_id, kind, expires_at, imposed_by_user_id, reason, created_at)
+            SELECT id, channel_id, user_id, kind, expires_at, imposed_by_user_id, reason, created_at
+            FROM channel_restrictions;
+        DROP TABLE channel_restrictions;
+        ALTER TABLE channel_restrictions_new RENAME TO channel_restrictions;
+        CREATE INDEX idx_channel_restrictions_lookup
+            ON channel_restrictions(channel_id, user_id, kind);
+
+        CREATE TABLE channel_members_new (
+            channel_id          INTEGER NOT NULL REFERENCES channels(id),
+            user_id             INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            granted_by_user_id  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            granted_by_label    TEXT,
+            created_at          TEXT NOT NULL,
+            PRIMARY KEY (channel_id, user_id)
+        );
+        INSERT INTO channel_members_new (channel_id, user_id, granted_by_user_id, created_at)
+            SELECT channel_id, user_id, granted_by_user_id, created_at FROM channel_members;
+        DROP TABLE channel_members;
+        ALTER TABLE channel_members_new RENAME TO channel_members;
+
+        CREATE TABLE moderator_grants_new (
+            id                  INTEGER PRIMARY KEY,
+            user_id             INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            object_type         TEXT NOT NULL CHECK (object_type IN ('board', 'file_area', 'channel')),
+            object_id           INTEGER,
+            permissions         INTEGER NOT NULL,
+            granted_by_user_id  INTEGER REFERENCES users(id) ON DELETE SET NULL,
+            granted_by_label    TEXT,
+            created_at          TEXT NOT NULL,
+            community_id        INTEGER REFERENCES communities(id)
+        );
+        INSERT INTO moderator_grants_new
+            (id, user_id, object_type, object_id, permissions, granted_by_user_id, created_at, community_id)
+            SELECT id, user_id, object_type, object_id, permissions, granted_by_user_id, created_at, community_id
+            FROM moderator_grants;
+        DROP TABLE moderator_grants;
+        ALTER TABLE moderator_grants_new RENAME TO moderator_grants;
+        CREATE UNIQUE INDEX idx_moderator_grants_per_object
+            ON moderator_grants(user_id, object_type, object_id)
+            WHERE object_id IS NOT NULL;
+        CREATE INDEX idx_moderator_grants_object
+            ON moderator_grants(object_type, object_id);
+        CREATE UNIQUE INDEX idx_moderator_grants_blanket
+            ON moderator_grants(user_id, object_type)
+            WHERE object_id IS NULL AND community_id IS NULL;
+        CREATE UNIQUE INDEX idx_moderator_grants_community_blanket
+            ON moderator_grants(user_id, object_type, community_id)
+            WHERE object_id IS NULL AND community_id IS NOT NULL;
+
+        CREATE TRIGGER users_keep_acting_name BEFORE DELETE ON users BEGIN
+            UPDATE blocklist SET blocked_by_label = OLD.username WHERE blocked_by_user_id = OLD.id;
+            UPDATE channel_restrictions SET imposed_by_label = OLD.username WHERE imposed_by_user_id = OLD.id;
+            UPDATE channel_members SET granted_by_label = OLD.username WHERE granted_by_user_id = OLD.id;
+            UPDATE moderator_grants SET granted_by_label = OLD.username WHERE granted_by_user_id = OLD.id;
+        END;
+        """,
+    ),
+    Migration(
+        description=(
+            "Issue #1634: whether a QWK network sends a message CP437 can't carry as UTF-8, "
+            "marked so in HEADERS.DAT. On for every network; a SysOp whose hub can't cope "
+            "switches it off."
+        ),
+        sql="""
+        ALTER TABLE qwknet_networks ADD COLUMN send_utf8 INTEGER NOT NULL DEFAULT 1;
+        """,
+    ),
 ]

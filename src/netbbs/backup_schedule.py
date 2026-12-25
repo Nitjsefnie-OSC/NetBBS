@@ -208,6 +208,7 @@ def validate_destination(
     if not os.access(path, os.W_OK | os.X_OK):
         raise BackupScheduleError(f"The node's account cannot write to {path}.")
     from netbbs.backup import _door_outbound_root_for, voidrunner_save_directory
+    from netbbs.doors.runtime import node_lunar_lander_dir
 
     resolved = path.resolve()
     # A backup copies these trees; a destination inside one would copy every
@@ -218,6 +219,7 @@ def validate_destination(
         (db_path.parent / f"{db_path.stem}_files", "the node's file storage"),
         (identity_dir, "the node's identity directory"),
         (voidrunner_save_directory(db_path)[0], "the Voidrunner save directory"),
+        (node_lunar_lander_dir(db_path), "the Lunar Lander records directory"),
         (_door_outbound_root_for(db_path), "the door outbound receipts"),
     ):
         if tree is not None and (resolved == tree.resolve() or resolved.is_relative_to(tree.resolve())):
@@ -438,8 +440,13 @@ def prune_scheduled_backups(db: Database, keep: int) -> PruneReport:
 
 
 def _short(reason: object) -> str:
+    """`reason` on one line of at most `_MAX_REASON_CHARS`. The middle goes:
+    a message often names a long path first and says what is wrong last."""
     text = " ".join(str(reason).split())
-    return text if len(text) <= _MAX_REASON_CHARS else text[: _MAX_REASON_CHARS - 3] + "..."
+    if len(text) <= _MAX_REASON_CHARS:
+        return text
+    kept = _MAX_REASON_CHARS - 3
+    return text[: kept // 2] + "..." + text[-(kept - kept // 2):]
 
 
 def run_scheduled_backup_pass(
@@ -448,7 +455,9 @@ def run_scheduled_backup_pass(
     """Run the due slot's backup, if any, and prune. Blocking; returns the
     outcome recorded in the node's backup history, or `None` if nothing was
     due."""
-    from netbbs.backup import BackupError, create_backup, default_backup_destination
+    from netbbs.backup import (
+        BackupError, backup_outcome, create_backup, default_backup_destination, stored_file_warnings,
+    )
 
     now = now or _utc_now()
     db = Database(db_path)
@@ -489,7 +498,9 @@ def run_scheduled_backup_pass(
         record_scheduled_backup(db, created)
         report = prune_scheduled_backups(db, schedule.keep)
         # One history row per run, success and retention together (Codex review).
-        outcome = "succeeded (scheduled)"
+        outcome = backup_outcome(created).replace("succeeded", "succeeded (scheduled)", 1)
+        for line in stored_file_warnings(created, limit=20):
+            _logger.warning("scheduled backup: %s", line)
         if report.errors:
             outcome += f"; retention: {_short('; '.join(report.errors))}"
         record_operational_run(db, "backup", outcome, detail=str(created))

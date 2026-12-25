@@ -6,6 +6,7 @@ import pytest
 
 from netbbs.auth.users import SYSOP_LEVEL, create_user
 from netbbs.boards.boards import create_board
+from netbbs.chat.channels import create_channel
 from netbbs.communities import create_community
 from netbbs.moderation import (
     BoardPermission,
@@ -42,6 +43,15 @@ def alice(db):
 @pytest.fixture
 def bob(db):
     return create_user(db, "bob", password="hunter2", user_level=10)
+
+
+@pytest.fixture(autouse=True)
+def _objects(db, sysop):
+    """Board 1 and channels 1 and 2, which the grants below name: a grant on
+    something that does not exist is refused (issue #1626)."""
+    create_board(db, "first board", creator=sysop)
+    create_channel(db, "first channel", creator=sysop)
+    create_channel(db, "second channel", creator=sysop)
 
 
 # -- granting: per-object ---------------------------------------------------
@@ -106,12 +116,12 @@ def test_per_object_and_blanket_grants_for_same_user_are_independent(db, sysop, 
 
 
 def test_grant_permissions_rejects_unknown_object_type(db, sysop, alice):
-    with pytest.raises(ModeratorGrantError):
+    with pytest.raises(ModeratorGrantError, match="unknown object_type 'nonsense'"):
         grant_permissions(db, alice, object_type="nonsense", object_id=1, permissions=BoardPermission.EDIT, granted_by=sysop)
 
 
 def test_grant_permissions_rejects_mismatched_permission_enum(db, sysop, alice):
-    with pytest.raises(ModeratorGrantError):
+    with pytest.raises(ModeratorGrantError, match="is not a BoardPermission member"):
         grant_permissions(
             db, alice, object_type="board", object_id=1,
             permissions=ChannelPermission.MODERATE, granted_by=sysop,
@@ -368,7 +378,7 @@ def test_sysop_bypass_still_validates_the_permission_type(db, real_sysop):
     """Input validation runs before the bypass check -- a SysOp passing
     a nonsensical object_type/permission combination is still caught,
     not silently waved through."""
-    with pytest.raises(ModeratorGrantError):
+    with pytest.raises(ModeratorGrantError, match="is not a BoardPermission member"):
         has_permission(
             db, real_sysop, object_type="board", object_id=1, permission=ChannelPermission.MODERATE
         )

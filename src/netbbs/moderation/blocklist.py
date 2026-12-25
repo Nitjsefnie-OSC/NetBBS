@@ -54,8 +54,11 @@ class BlocklistEntry:
     fingerprint: str | None
     local_user_id: int | None
     reason: str | None
-    blocked_by_user_id: int
+    # None once that account was deleted (issue #1642); the label then
+    # keeps its name, see `netbbs.auth.users.acting_person_label`.
+    blocked_by_user_id: int | None
     created_at: str
+    blocked_by_label: str | None = None
 
 
 def block_user(db: Database, target: User, *, blocked_by: User, reason: str | None = None) -> BlocklistEntry:
@@ -111,6 +114,13 @@ def block_user(db: Database, target: User, *, blocked_by: User, reason: str | No
             """,
             (target.id, reason, blocked_by.id, created_at),
         )
+        # The block and its entry in the account's history commit together.
+        from netbbs.moderation.log import record_action_without_commit
+
+        record_action_without_commit(
+            db, actor=blocked_by, action="block_user", target_user_id=target.id,
+            detail=f"reason={reason}" if reason else None,
+        )
     except sqlite3.IntegrityError as exc:
         db.connection.rollback()
         raise BlocklistError(f"{target.username!r} is already blocked") from exc
@@ -123,7 +133,7 @@ def block_user(db: Database, target: User, *, blocked_by: User, reason: str | No
     return _get_entry_for_user(db, target)
 
 
-def unblock_user(db: Database, target: User) -> None:
+def unblock_user(db: Database, target: User, *, actor: User | None = None) -> None:
     """Remove `target` from the blocklist, if present. Not an error if
     they weren't blocked in the first place — same "idempotent removal"
     shape as most unblock/unban operations.
@@ -133,11 +143,22 @@ def unblock_user(db: Database, target: User) -> None:
     a pre-existing fingerprint-keyed row from before that function
     stopped creating them (see `block_user`'s own docstring), so an old
     database's legacy block is still fully removable here even if it was
-    never migrated via `migrate_blocklist_key_to_local_user`."""
-    db.connection.execute(
-        "DELETE FROM blocklist WHERE local_user_id = ? OR fingerprint = ?",
-        (target.id, target.fingerprint),
-    )
+    never migrated via `migrate_blocklist_key_to_local_user`.
+
+    With `actor`, a removal that took a block away is recorded in the
+    account's history in the same transaction."""
+    try:
+        removed = db.connection.execute(
+            "DELETE FROM blocklist WHERE local_user_id = ? OR fingerprint = ?",
+            (target.id, target.fingerprint),
+        ).rowcount
+        if removed and actor is not None:
+            from netbbs.moderation.log import record_action_without_commit
+
+            record_action_without_commit(db, actor=actor, action="unblock_user", target_user_id=target.id)
+    except BaseException:
+        db.connection.rollback()
+        raise
     db.connection.commit()
 
 
@@ -192,6 +213,15 @@ def migrate_blocklist_key_to_local_user(db: Database, *, old_fingerprint: str, l
     )
 
 
+def get_block(db: Database, user: User) -> BlocklistEntry | None:
+    """The entry blocking `user`, or None: `is_blocked` with who placed it."""
+    row = db.connection.execute(
+        "SELECT * FROM blocklist WHERE local_user_id = ? OR fingerprint = ?",
+        (user.id, user.fingerprint),
+    ).fetchone()
+    return _row_to_entry(row) if row is not None else None
+
+
 def list_blocklist(db: Database) -> list[BlocklistEntry]:
     rows = db.connection.execute("SELECT * FROM blocklist ORDER BY created_at").fetchall()
     return [_row_to_entry(row) for row in rows]
@@ -204,13 +234,10 @@ def _get_entry_for_user(db: Database, user: User) -> BlocklistEntry:
     # a fresh block_user call would refuse to duplicate (its own UNIQUE
     # index), the same "OR fingerprint" pattern is_blocked/unblock_user
     # use.
-    row = db.connection.execute(
-        "SELECT * FROM blocklist WHERE local_user_id = ? OR fingerprint = ?",
-        (user.id, user.fingerprint),
-    ).fetchone()
-    if row is None:
+    entry = get_block(db, user)
+    if entry is None:
         raise BlocklistError(f"no blocklist entry found for {user.username!r}")
-    return _row_to_entry(row)
+    return entry
 
 
 def _row_to_entry(row: sqlite3.Row) -> BlocklistEntry:
@@ -221,4 +248,5 @@ def _row_to_entry(row: sqlite3.Row) -> BlocklistEntry:
         reason=row["reason"],
         blocked_by_user_id=row["blocked_by_user_id"],
         created_at=row["created_at"],
+        blocked_by_label=row["blocked_by_label"],
     )

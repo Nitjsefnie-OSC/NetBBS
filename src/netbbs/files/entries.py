@@ -35,23 +35,29 @@ from netbbs.auth.users import SYSOP_LEVEL, StaffPermission, User
 from netbbs.boards.content_id import compute_content_id
 from netbbs.boards.posts import PENDING_ORDER_SQL
 from netbbs.config import get_expiry_grace_period_days
-from netbbs.files.areas import FileArea
+from netbbs.files.areas import FileArea, current_file_area
 from netbbs.files.diz import (
     MAX_DESCRIPTION_BYTES,
     MAX_DESCRIPTION_LINES,
     normalize_description,
 )
-from netbbs.files.storage import move_temp_file_into_storage, read_bytes, store_bytes
-from netbbs.communities import require_read_gate, require_write_gate
+from netbbs.files.storage import move_temp_file_into_storage, read_bytes, storage_path_for, store_bytes
+from netbbs.communities import require_read_gate, require_write_gate, resource_age_gate
 from netbbs.moderation import BoardPermission, has_permission, record_action
 from netbbs.permissions import require_level
+from netbbs.row_identity import still_exists
 from netbbs.search import reindex_file
 from netbbs.storage.database import Database
-from netbbs.timeutil import utc_now_iso
+from netbbs.timeutil import parse_utc_iso, utc_iso, utc_now_iso
 
 
 class FileEntryError(Exception):
     """Raised for file upload/lookup/moderation failures."""
+
+
+class FileAreaGoneError(FileEntryError):
+    """The file area a caller holds was deleted while they were in it. Its
+    row number may already belong to a newer area (`netbbs.row_identity`)."""
 
 
 @dataclass(frozen=True)
@@ -71,6 +77,13 @@ class FileEntry:
     status: str
     pinned: bool
     exempt_from_expiry: bool
+    # What the entry was shown under when it was uploaded to an area that
+    # displays verified names (design doc §5.5): the uploader's display name
+    # or username, and their attested real name if they had one then.
+    # `uploader_shown_name` is `None` for an upload made where names were
+    # not displayed, which shows its plain `uploader_label`.
+    uploader_shown_name: str | None = None
+    uploader_verified_name: str | None = None
 
 
 def upload_file(
@@ -100,8 +113,7 @@ def upload_file(
     `approve_file`/`delete_file` for how a pending upload gets
     resolved, and `list_pending_files` for the moderation queue view.
     """
-    require_write_gate(db, uploader, area)
-    _refuse_hidden_area(db, area)
+    _require_may_upload(db, _stored_area(db, area), uploader)
     # Before the bytes are stored, not after (Codex review): a
     # description this node will refuse should never leave a blob in
     # content-addressed storage with no row referencing it, waiting for
@@ -114,9 +126,41 @@ def upload_file(
     )
 
 
+def _stored_area(db: Database, area: FileArea) -> FileArea:
+    """`area` as stored now (`areas.current_file_area`): a caller's screen, or
+    a transfer of a large file, holds one opened long before (issue #1625)."""
+    current = current_file_area(db, area)
+    if current is None:
+        raise FileAreaGoneError(f"file area {area.name!r} no longer exists")
+    return current
+
+
+def _require_may_upload(db: Database, area: FileArea, uploader: User) -> None:
+    """The gates on uploading to `area` (design doc §5.1): its write level, or
+    a write grant, raising `InsufficientLevelError`; then its age and
+    verified-name requirements and whether it is hidden, raising
+    `FileEntryError`."""
+    from netbbs.attestation import meets_name_requirement
+    from netbbs.communities import get_effective_name_requirement
+
+    require_write_gate(db, uploader, area)
+    if resource_age_gate(db, uploader, area) != "pass":
+        raise FileEntryError("this file area has an age requirement you do not meet")
+    if not meets_name_requirement(db, uploader, get_effective_name_requirement(db, area)):
+        raise FileEntryError("this file area needs a verified name")
+    _refuse_hidden_area(db, area)
+
+
+def _require_area_exists(db: Database, area: FileArea) -> None:
+    if not still_exists(db, "file_area", area):
+        raise FileAreaGoneError("this file area no longer exists")
+
+
 def _refuse_hidden_area(db: Database, area: FileArea) -> None:
     """Issue #683: a caller who opened the area before the SysOp excluded it
-    still holds the `FileArea`; an upload into it is refused here."""
+    still holds the `FileArea`; an upload into it is refused here. So is one
+    into an area deleted since."""
+    _require_area_exists(db, area)
     # `SELECT *` and a key check, so a database migrated only partway (the
     # legacy-schema tests) still takes uploads.
     row = db.connection.execute("SELECT * FROM file_areas WHERE id = ?", (area.id,)).fetchone()
@@ -160,8 +204,7 @@ def upload_file_from_temp(
     either way.
     """
     try:
-        require_write_gate(db, uploader, area)
-        _refuse_hidden_area(db, area)
+        _require_may_upload(db, _stored_area(db, area), uploader)
         # Validated before the move, for the same reason `upload_file`
         # validates before storing (Codex review) -- and here a refusal
         # after the move would strand the staging file's content in
@@ -172,10 +215,18 @@ def upload_file_from_temp(
     except Exception:
         temp_path.unlink(missing_ok=True)
         raise
-    return _finalize_upload(
+    entry = _finalize_upload(
         db, area, uploader, filename,
         sha256=sha256, size_bytes=size_bytes, storage_path=storage_path, description=description,
     )
+    if entry.status == "approved":
+        # A caller's upload (this is its path, Zmodem and browser alike) in
+        # an area that hatches automatically goes into its file echo now
+        # (issue #1476); in a moderated area, on approval instead.
+        from netbbs.ftn.hatch import auto_hatch  # netbbs.ftn imports this module
+
+        auto_hatch(db, entry.file_id)
+    return entry
 
 
 def _finalize_upload(
@@ -195,7 +246,6 @@ def _finalize_upload(
     everything from here on is identical regardless of how the bytes
     got there."""
     description = validate_description(description)
-    status = "pending" if area.moderated else "approved"
     created_at = utc_now_iso()
     uploader_identifier = uploader.fingerprint or uploader.username
     file_id = compute_content_id(
@@ -209,7 +259,13 @@ def _finalize_upload(
         }
     )
 
+    db.connection.execute("BEGIN IMMEDIATE")
     try:
+        # Asked again with the write lock held (issue #1625): moderation
+        # switched on while the bytes came in holds this upload.
+        area = _stored_area(db, area)
+        _require_may_upload(db, area, uploader)
+        status = "pending" if area.moderated else "approved"
         db.connection.execute(
             """
             INSERT INTO files
@@ -233,14 +289,40 @@ def _finalize_upload(
                 status,
             ),
         )
+        _freeze_uploader_without_commit(db, area, uploader, file_id)
         db.connection.commit()
     except sqlite3.IntegrityError as exc:
+        db.connection.rollback()
         raise FileEntryError(
             "could not record upload — identical content uploaded twice in the same instant?"
         ) from exc
+    except BaseException:
+        db.connection.rollback()
+        raise
 
     reindex_file(db, area.id, file_id)
     return get_file(db, file_id)
+
+
+def _freeze_uploader_without_commit(db: Database, area: FileArea, uploader: User, file_id: str) -> None:
+    """Keep on new entry `file_id` what `area` shows `uploader` as now, when
+    it displays verified names (its own requirement, else its Community's),
+    as a board post does (design doc §5.5). Nothing is written in any other
+    area, so the INSERT stays valid on older schemas."""
+    from netbbs.attestation import primary_name_for_resource, verified_name_to_freeze
+    from netbbs.communities import get_effective_name_requirement
+
+    requirement = get_effective_name_requirement(db, area)
+    if requirement != "verified_and_displayed":
+        return
+    db.connection.execute(
+        "UPDATE files SET uploader_shown_name = ?, uploader_verified_name = ? WHERE file_id = ?",
+        (
+            primary_name_for_resource(db, uploader),
+            verified_name_to_freeze(db, uploader, name_requirement=requirement),
+            file_id,
+        ),
+    )
 
 
 def get_file(db: Database, file_id: str) -> FileEntry:
@@ -262,7 +344,7 @@ def get_file(db: Database, file_id: str) -> FileEntry:
     row = db.connection.execute("SELECT * FROM files WHERE file_id = ?", (file_id,)).fetchone()
     if row is None:
         raise FileEntryError(f"no such file: {file_id!r}")
-    return _row_to_file_entry(row)
+    return _row_to_file_entry(db, row)
 
 
 _DEFAULT_PAGE_SIZE = 5
@@ -349,6 +431,7 @@ def list_files_page(
     are listed first, exactly as `list_posts_page(with_pinned=True)` lists
     pinned posts -- see there. They stay in the dated feed too.
     """
+    area = _stored_area(db, area)
     require_read_gate(db, requesting_user, area)
     if before is not None and after is not None:
         raise ValueError("specify at most one of before/after")
@@ -366,7 +449,7 @@ def list_files_page(
             """,
             (area.id, created_at, file_id, limit),
         ).fetchall()
-        entries = [_row_to_file_entry(row) for row in rows]
+        entries = [_row_to_file_entry(db, row) for row in rows]
     elif before is not None:
         created_at, file_id = before
         rows = db.connection.execute(
@@ -378,7 +461,7 @@ def list_files_page(
             """,
             (area.id, created_at, file_id, limit),
         ).fetchall()
-        entries = [_row_to_file_entry(row) for row in reversed(rows)]
+        entries = [_row_to_file_entry(db, row) for row in reversed(rows)]
     else:
         rows = db.connection.execute(
             """
@@ -389,7 +472,7 @@ def list_files_page(
             """,
             (area.id, limit),
         ).fetchall()
-        entries = [_row_to_file_entry(row) for row in reversed(rows)]
+        entries = [_row_to_file_entry(db, row) for row in reversed(rows)]
 
     if not entries:
         return _with_pinned_files(
@@ -493,7 +576,9 @@ def count_listed_files(db: Database, area: FileArea) -> tuple[int, str | None]:
         row = db.connection.execute(
             """
             SELECT COUNT(*), MAX(created_at) FROM files
-            WHERE area_id = ? AND status = 'approved' AND (exempt_from_expiry = 1 OR created_at >= ?)
+            WHERE area_id = ? AND status = 'approved' AND (
+                  exempt_from_expiry = 1 OR COALESCE(julianday(created_at) >= julianday(?), 1)
+            )
             """,
             (area.id, _cutoff_iso(area.max_file_age_days)),
         ).fetchone()
@@ -512,8 +597,10 @@ def approve_file(db: Database, entry: FileEntry, *, approved_by: User) -> FileEn
     longer pending, the same rule as `netbbs.boards.posts.approve_post`."""
     _require_area_permission(db, entry, approved_by, BoardPermission.APPROVE)
 
+    # By `file_id`: the row number may already belong to a newer upload the
+    # moderator has not seen (issue #1626).
     cursor = db.connection.execute(
-        "UPDATE files SET status = 'approved' WHERE id = ? AND status = 'pending'", (entry.id,)
+        "UPDATE files SET status = 'approved' WHERE file_id = ? AND status = 'pending'", (entry.file_id,)
     )
     db.connection.commit()
     if cursor.rowcount == 0:
@@ -528,6 +615,21 @@ def approve_file(db: Database, entry: FileEntry, *, approved_by: User) -> FileEn
         detail=entry.file_id,
     )
     reindex_file(db, entry.area_id, entry.file_id)
+    # A file that arrived by TIC replaces what its `Replaces` names once it
+    # is visible, which in a moderated area is now (design doc §6.8).
+    from netbbs.ftn.fileecho import apply_replaces  # netbbs.ftn imports this module
+
+    apply_replaces(db, entry.id)
+    # A TIC file goes on to the links carrying its echo once it is visible
+    # (issue #1479); never raises.
+    from netbbs.ftn.ticfwd import forward_approved
+
+    forward_approved(db, entry.file_id)
+    # An approved upload in an area that hatches automatically goes into its
+    # file echo once (issue #1476).
+    from netbbs.ftn.hatch import auto_hatch
+
+    auto_hatch(db, entry.file_id)
     return get_file(db, entry.file_id)
 
 
@@ -554,9 +656,10 @@ def delete_file(db: Database, entry: FileEntry, *, deleted_by: User) -> None:
     action = "reject" if entry.status == "pending" else "delete"
     # Only the file as it was decided on (Codex review on #796): a rejection
     # authorized by APPROVE must never remove an upload approved in between,
-    # and a decision on a stale copy must not be logged as made.
+    # and a decision on a stale copy must not be logged as made. By `file_id`,
+    # as `approve_file` matches.
     deleted = db.connection.execute(
-        "DELETE FROM files WHERE id = ? AND status = ?", (entry.id, entry.status)
+        "DELETE FROM files WHERE file_id = ? AND status = ?", (entry.file_id, entry.status)
     ).rowcount
     if not deleted:
         db.connection.rollback()
@@ -758,7 +861,7 @@ def list_pending_files(
             """,
             (area.id, requesting_user.id, cap),
         ).fetchall()
-    return [_row_to_file_entry(row) for row in rows]
+    return [_row_to_file_entry(db, row) for row in rows]
 
 
 def count_pending_files(db: Database, area: FileArea) -> int:
@@ -784,7 +887,7 @@ def list_node_pending_files(db: Database, *, requesting_user: User, limit: int) 
         """,
         (limit,),
     ).fetchall()
-    return [_row_to_file_entry(row) for row in rows]
+    return [_row_to_file_entry(db, row) for row in rows]
 
 
 def list_expired_files(db: Database, area: FileArea, *, requesting_user: User) -> list[FileEntry]:
@@ -818,21 +921,22 @@ def list_expired_files(db: Database, area: FileArea, *, requesting_user: User) -
         "SELECT * FROM files WHERE area_id = ? AND status = 'expired' ORDER BY created_at, file_id",
         (area.id,),
     ).fetchall()
-    return [_row_to_file_entry(row) for row in rows]
+    return [_row_to_file_entry(db, row) for row in rows]
 
 
 def expired_file_purge_at(db: Database, area: FileArea, entry: FileEntry) -> str | None:
     """When `_sweep_expired_files` will delete `entry`'s row, as a UTC
     ISO timestamp -- the deadline the SysOp's recovery screen shows --
     or `None` when no sweep will: the area has no maximum file age any
-    more, or the file was exempted after it expired."""
+    more, the file was exempted after it expired, or its date cannot be
+    read, and the sweep leaves it alone (issue #1631)."""
     if area.max_file_age_days is None or entry.exempt_from_expiry:
         return None
-    created = datetime.datetime.fromisoformat(entry.created_at)
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=datetime.timezone.utc)
-    purge = created + datetime.timedelta(days=area.max_file_age_days + get_expiry_grace_period_days(db))
-    return purge.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    lasts = datetime.timedelta(days=area.max_file_age_days + get_expiry_grace_period_days(db))
+    try:
+        return utc_iso(parse_utc_iso(entry.created_at) + lasts)
+    except (ValueError, OverflowError):
+        return None
 
 
 # At most this many pinned files are listed; see
@@ -847,6 +951,7 @@ def list_pinned_files(
     Requires only `area.min_read_level` -- see
     `netbbs.boards.posts.list_pinned_posts` for the identical
     reasoning."""
+    _require_area_exists(db, area)
     require_read_gate(db, requesting_user, area)
     rows = db.connection.execute(
         """
@@ -856,7 +961,7 @@ def list_pinned_files(
         """,
         (area.id, limit),
     ).fetchall()
-    return [_row_to_file_entry(row) for row in rows]
+    return [_row_to_file_entry(db, row) for row in rows]
 
 
 def _require_area_permission(
@@ -879,9 +984,13 @@ def _sweep_expired_files(db: Database, area: FileArea) -> None:
     Lazily bring `area`'s file statuses up to date — mirrors
     `netbbs.boards.posts._sweep_expired_posts` exactly, including the
     "no background scheduler exists" reasoning behind running this at
-    the top of `list_files_page` rather than on a timer.
+    the top of `list_files_page` rather than on a timer. As there, a file
+    whose date cannot be read does not expire (issue #1631).
     """
     if area.max_file_age_days is None:
+        return
+    if not still_exists(db, "file_area", area):
+        # As `_sweep_expired_posts`: never by a deleted area's age limit.
         return
 
     expiry_cutoff = _cutoff_iso(area.max_file_age_days)
@@ -897,7 +1006,7 @@ def _sweep_expired_files(db: Database, area: FileArea) -> None:
             """
             SELECT file_id FROM files
             WHERE area_id = ? AND status = 'approved' AND exempt_from_expiry = 0
-                  AND created_at < ?
+                  AND julianday(created_at) < julianday(?)
             """,
             (area.id, expiry_cutoff),
         ).fetchall()
@@ -906,7 +1015,7 @@ def _sweep_expired_files(db: Database, area: FileArea) -> None:
         """
         UPDATE files SET status = 'expired'
         WHERE area_id = ? AND status = 'approved' AND exempt_from_expiry = 0
-              AND created_at < ?
+              AND julianday(created_at) < julianday(?)
         """,
         (area.id, expiry_cutoff),
     )
@@ -919,7 +1028,7 @@ def _sweep_expired_files(db: Database, area: FileArea) -> None:
             """
             SELECT file_id FROM files
             WHERE area_id = ? AND status = 'expired' AND exempt_from_expiry = 0
-                  AND created_at < ?
+                  AND julianday(created_at) < julianday(?)
             """,
             (area.id, deletion_cutoff),
         ).fetchall()
@@ -928,7 +1037,7 @@ def _sweep_expired_files(db: Database, area: FileArea) -> None:
         """
         DELETE FROM files
         WHERE area_id = ? AND status = 'expired' AND exempt_from_expiry = 0
-              AND created_at < ?
+              AND julianday(created_at) < julianday(?)
         """,
         (area.id, deletion_cutoff),
     )
@@ -938,7 +1047,7 @@ def _sweep_expired_files(db: Database, area: FileArea) -> None:
         reindex_file(db, area.id, file_id)
 
 
-def _row_to_file_entry(row: sqlite3.Row) -> FileEntry:
+def _row_to_file_entry(db: Database, row: sqlite3.Row) -> FileEntry:
     return FileEntry(
         id=row["id"],
         file_id=row["file_id"],
@@ -947,7 +1056,10 @@ def _row_to_file_entry(row: sqlite3.Row) -> FileEntry:
         description=row["description"],
         size_bytes=row["size_bytes"],
         sha256=row["sha256"],
-        storage_path=row["storage_path"],
+        # Worked out from where this database is now. The stored column holds
+        # where it was at upload: after a restore to another path that is a
+        # directory that is gone, or the original node's (issue #1618).
+        storage_path=str(storage_path_for(db, row["sha256"])),
         uploader_user_id=row["uploader_user_id"],
         uploader_label=row["uploader_label"],
         uploader_fingerprint=row["uploader_fingerprint"],
@@ -955,4 +1067,7 @@ def _row_to_file_entry(row: sqlite3.Row) -> FileEntry:
         status=row["status"],
         pinned=bool(row["pinned"]),
         exempt_from_expiry=bool(row["exempt_from_expiry"]),
+        # Absent on a schema before the verified-name freeze.
+        uploader_shown_name=row["uploader_shown_name"] if "uploader_shown_name" in row.keys() else None,
+        uploader_verified_name=row["uploader_verified_name"] if "uploader_verified_name" in row.keys() else None,
     )

@@ -105,7 +105,7 @@ from netbbs.rendering import (
     colored,
     continue_prompt,
     field_row,
-    menu_grid,
+    fit_menu,
     menu_key,
     menu_row,
     sanitize_text,
@@ -321,6 +321,11 @@ def main_menu_entries(
     return MainMenuEntries(explore_options, personal_options, system_options, has_mail, unread)
 
 
+def _terminal_rows(text: str, width: int) -> int:
+    """The rows `text` takes once it is wrapped to `width`, as it is written."""
+    return wrap_terminal_text(text, width).count("\r\n") + 1
+
+
 async def _draw_main_menu(
     session: Session, db: Database, mailbox: MessageMailbox, user: User,
     *, node_controls: NodeControls | None = None, notice: str | None = None,
@@ -509,12 +514,23 @@ async def _draw_main_menu(
         clear=False if masthead else redraw,
         unicode_style=unicode_style, collapsed=collapsed,
         header_color=effective_header_color(session, db), node_name_gradient=session.node_name_gradient)
-    options = menu_grid(
-        [("Explore", explore_options), ("You", personal_options), ("System", system_options)],
-        width=session.terminal_width,
-        height=session.terminal_height,
-        description_level=menu_description_level(db, user),
-    )
+    # Fitted to the finished screen (issue #1639), not to the terminal's height
+    # alone: at 80x24 one Community or a notice pushed the title off the top.
+    sections = [("Explore", explore_options), ("You", personal_options), ("System", system_options)]
+    width = max(1, session.terminal_width)
+    level = menu_description_level(db, user)
+    used_rows = _terminal_rows(title, width) + sum(_terminal_rows(line, width) for line in extra_lines)
+    used_rows += pending_notice_rows(session) + _terminal_rows(prompt, max(1, width - 2))
+    if not redraw and not masthead:
+        used_rows += 1  # the blank row the screen starts with
+    art_rows = _terminal_rows(masthead, max(1, physical_terminal_width(session))) if masthead else 0
+    height = session.terminal_height
+    menu = fit_menu(sections, width=width, height=height, used_rows=used_rows + art_rows, description_level=level)
+    if masthead and not menu.fits:
+        # Art too tall for any form of the menu scrolls away whatever is drawn
+        # under it; what must stay is the title and the entries below it.
+        menu = fit_menu(sections, width=width, height=height, used_rows=used_rows, description_level=level)
+    options = f"{menu.text}\r\n" if menu.spaced else menu.text
     if masthead:
         prefix = clear_screen() if redraw else ""
         # Paced on the first main menu of the connection only (issue #929).
@@ -522,12 +538,12 @@ async def _draw_main_menu(
             session, f"{prefix}{masthead}", speed=art_speed(db, MAIN_MENU_ART), once=MAIN_MENU_ART,
             limit=art_time_limit(db, MAIN_MENU_ART),
         )
-        await session.write_line(f"{title}\r\n{options}\r\n")
+        await session.write_line(f"{title}\r\n{options}")
     else:
         # Masthead disabled (the default): identical bytes to before
         # issue #161, unconditionally -- no existing node's output
         # changes just because this module now exists.
-        await session.write_line(f"\r\n{title}\r\n{options}\r\n")
+        await session.write_line(f"\r\n{title}\r\n{options}")
     for line in extra_lines:
         await session.write_line(line)
     # An outcome from a flow that unwound all the way back here (a download
@@ -700,7 +716,7 @@ async def _draw_slot_main_menu(
     # Rows as written: a carried notice can hold several lines joined by
     # CR LF (an access change), and long lines wrap.
     width = max(1, session.terminal_width)
-    below = sum(wrap_terminal_text(line, width).count("\r\n") + 1 for line in extra_lines)
+    below = sum(_terminal_rows(line, width) for line in extra_lines)
     below += pending_notice_rows(session)
     plan = plan_slot_main_menu(session, art, labels, fields, rows_below=below, prompt=prompt)
     if plan.text is None:
@@ -1315,7 +1331,7 @@ async def _main_menu_loop(
                 redraw = True
             elif choice == "v" and offers_verify(user):
                 await end_choice_line(session)
-                await _verify_identity_menu(session, db, user)
+                await _verify_identity_menu(session, db, user, lane=lane)
                 redraw = True
             elif choice == "s" and meets_level(user, SYSOP_LEVEL):
                 await end_choice_line(session)
@@ -1510,7 +1526,8 @@ async def _how_this_board_works(session: Session, db: Database, user: User) -> N
         + (" Clicking a [letter] works too." if web else ""),
         "Lists number their rows: type the number (03, or 3 and Enter), or move with the arrow keys and press Enter.",
         "[B]ack goes one level up. [N]ew scan shows what is new since your last visit, one place after another.",
-        f"{help_key_label(session)} or ? shows help on every screen.",
+        f"{help_key_label(session)} or ? shows help on every screen. Menu descriptions in Your profile "
+        "put a line about each item under it.",
         "",
         _contact_line(sysops, caller_mail_refusal(session, db, user)),
         "",
@@ -1748,6 +1765,10 @@ async def _enter_communities(
             title="Communities",
             own=True,
             empty_message="No Communities exist yet.",
+            help_about=(
+                "Communities gather boards, chat channels, file areas and games on one topic. "
+                "Pick one to see what it holds."
+            ),
             start_stable_id=last_id,
             redraw_in_place=redraw_in_place_enabled(db, user),
             unicode_style=unicode_style_enabled(db, user),

@@ -6,12 +6,12 @@ caller, use the [user handbook](NetBBS-User-Handbook.md#play-a-door-game) and ea
 game's own help. For building a door, use the
 [developer handbook](NetBBS-Developer-Handbook.md#developing-a-native-door).
 
-NetBBS supplies integration and three bundled games: Retro Trivia, Voidrunner,
-and War Dialer. Third-party games and their execution environments are installed
+NetBBS supplies integration and four bundled games: Retro Trivia, Voidrunner,
+War Dialer and Lunar Lander. Third-party games and their execution environments are installed
 by the SysOp. **MANUAL — outside NetBBS** identifies work on the host or in another
 program. NetBBS does not download games, obtain licenses, or install emulators.
-A single script of your own can be sent from inside NetBBS with **Content → Doors
-→ Upload** and then registered with **From disk**; installations with runtimes,
+A single script of your own can be sent from inside NetBBS with **Content ▸ Doors
+▸ Upload** and then registered with **From disk**; installations with runtimes,
 several files or their own directory layout still go onto the host directly.
 
 ## Find the procedure you need
@@ -27,6 +27,8 @@ several files or their own directory layout still go onto the host directly.
 - [Remote services](#remote-services-tunnel-first) and [BBSLink](#bbslink)
 - [War Dialer maintenance and recovery](#war-dialer-shared-world-sessions)
 - [Voidrunner saves and recovery](#voidrunner-careers-and-concurrent-sessions)
+- [Lunar Lander pilot records](#lunar-lander-pilot-records)
+- [Running a newer game release](#running-a-newer-game-release) than NetBBS bundles
 - [Verification and troubleshooting](#verification-and-troubleshooting)
 
 ## Bundled games at a glance
@@ -34,18 +36,22 @@ several files or their own directory layout still go onto the host directly.
 | Game | State and operating concern |
 | --- | --- |
 | Retro Trivia | Fresh question round each launch; no persistent career to migrate |
-| Voidrunner | Per-player career files and scores; one session per pilot; save root depends on the service environment |
+| Voidrunner | Per-player career files and scores; one session per pilot; kept beside the node database unless changed |
 | War Dialer | Shared SQLite world owned by one node; concurrent play; maintenance required for administrative season/reset operations |
+| Lunar Lander | Real-time flight; per-node SQLite pilot records, best landing per mission; needs an 80x24 terminal |
 
-The three games are developed in their own repositories,
+The four games are developed in their own repositories,
 [Thiesi/Voidrunner](https://github.com/Thiesi/Voidrunner),
-[Thiesi/RetroTrivia](https://github.com/Thiesi/RetroTrivia) and
-[Thiesi/WarDialer](https://github.com/Thiesi/WarDialer), and each NetBBS
+[Thiesi/RetroTrivia](https://github.com/Thiesi/RetroTrivia),
+[Thiesi/WarDialer](https://github.com/Thiesi/WarDialer) and
+[Thiesi/LunarLander](https://github.com/Thiesi/LunarLander), and each NetBBS
 release bundles one tagged release of each. Report game bugs there; the save,
 world, backup and resize behaviour below is NetBBS's and is reported here.
 
-Use the Gallery to register them from the installed package. Keep game and runtime
-versions together. Do not replace a career or world merely to bypass a compatibility
+Use the Gallery to register them from the installed package. To run a newer game
+release before NetBBS bundles it, see
+[Running a newer game release](#running-a-newer-game-release); never edit the
+installed copy. Do not replace a career or world merely to bypass a compatibility
 error. The detailed game strategy and screen walkthroughs formerly repeated here
 are available in the games' help and the developer design reference; this guide
 focuses on operating and recovering them.
@@ -81,6 +87,27 @@ every career, on the game's Pilot Record screen under <kbd>A</kbd>. They live in
 saves and the `scores/` records already under the save root, so backups and
 restores need nothing new. An existing career unlocks what it has already done
 the first time it is opened with this version.
+
+Voidrunner allows each caller twelve jumps a real day, banked for up to two
+days. The day turns at midnight on the node's calendar. Once a month it also
+opens the Regatta: one galaxy for every pilot on the node, flown in a second
+career beside the caller's own and ranked by net worth until the month turns.
+Both careers draw on the same jump allowance. **MANUAL — inside NetBBS:** to
+change the allowance, add `"DOOR_JUMPS":"N"` to the Voidrunner door's profile
+environment JSON, where `0` means no limit. To switch the Regatta off, add
+`"DOOR_REGATTA":"0"`. Leave `DOOR_JUMPS_DAY` unset, and never give
+`DOOR_REGATTA` a month: those pins exist for the game's own tests. Each month's
+Regatta careers and score records are kept in `regatta/<YYYY-MM>/` under the
+save directory, and NetBBS backups and restores take them along with the
+callers' own careers. Game events reach NetBBS from a caller's own career only,
+never from a Regatta career.
+
+**Upgrading to this version is one-way for Voidrunner.** Careers saved by older
+versions upgrade the first time they are opened. Once a caller has played on
+this version, an older NetBBS cannot read that career. Take a backup before
+upgrading, and do not roll the node back after callers have played. Open
+futures orders are refunded in full when a career is first opened, because the
+futures exchange is gone.
 
 ## War Dialer shared-world sessions
 
@@ -148,11 +175,11 @@ delete the world, or copy only a live database file as a recovery shortcut.
 
 ### SysOp status, maintenance and competition controls
 
-In the SysOp console, open the War Dialer door under **Content → Doors** and
-choose **[W]orld**. The screen shows the world this door plays (the same path
+In the SysOp console, open the War Dialer door under **Content ▸ Doors** and
+choose <kbd>W</kbd> **World**. The screen shows the world this door plays (the same path
 the launcher and the backup use), its schema, node namespace, maintenance state,
 stored season, row counts and ten recent operations, and switches maintenance
-on and off. Only a door that launches War Dialer offers **[W]orld**; with several
+on and off. Only a door that launches War Dialer offers **World**; with several
 War Dialer doors, each shows its own world. A world nobody has played yet does
 not exist, and the screen says so rather than creating it.
 
@@ -174,11 +201,11 @@ normally: door-session history records an ordinary exit, not a crash, so the
 crashes listed there are real ones.
 No operator command starts, stops or redeploys the BBS service for you.
 
-**Season advance or reset in the console.** On the **[W]orld** screen of a live
-node, **[N]ext season** starts the next numbered season and **Reset [c]ompetition**
+**Season advance or reset in the console.** On the **World** screen of a live
+node, <kbd>N</kbd> **Next season** starts the next numbered season and <kbd>C</kbd> **Competition reset**
 also clears receipts. Both need maintenance on first, then ask for a reason
 (1-240 characters, recorded in the world's audit) and the exact world filename.
-A complete node backup is taken in the backup destination (**Operations → Backup**,
+A complete node backup is taken in the backup destination (**Operations ▸ Full backups**,
 `netbbs_backups/` beside the database unless changed) and verified before anything
 changes; the result line names it. The node keeps
 running: maintenance keeps callers out, and a caller still inside the world
@@ -418,8 +445,137 @@ the journal or retained generations merely to bypass a failed restore.
 
 Backups predating this component restore the node without touching external game
 data. Restore a separately retained, matching game backup manually in that case.
-Copy completed backups off-machine and manage retention separately; NetBBS does
-not configure a scheduler, remote storage, or automatic deletion.
+Copy completed backups off-machine. A schedule
+and how many backups to keep are set under **Operations ▸ Full backups**; the
+copy to another machine stays yours to arrange.
+
+## Lunar Lander pilot records
+
+Lunar Lander keeps one SQLite file, `pilots.db`: each pilot's best landing on
+each ranked mission and the recorded run behind it, which other pilots can fly
+against as a ghost, plus achievements, programs and Grand Tours. Training,
+crashes and aborted flights are never recorded. A flight has no save of its
+own, so a caller who hangs up mid-flight loses that flight and nothing else.
+
+The game also keeps a `live/` folder beside `pilots.db`, so each pilot sees
+who else on the node is flying right now. Each running door keeps one small
+file there, refreshed every few seconds and removed when the door exits; a door
+that dies leaves its file to go stale. These files are not records, and backups
+leave them out. `DOOR_LL_LIVE=0` in the door's profile environment turns this
+off.
+
+`DOOR_LL_TODAY=YYYY-MM-DD` pins the game's date, so the dailies, the weekend
+specials and the Program season follow it. It is a testing and preview aid,
+not a setting for a live node: dailies flown while it is set are filed under
+the pinned date, in the bests, the board, the ghosts and the streaks. An
+invalid value is ignored.
+
+| | |
+| --- | --- |
+| **Location** | `<database>.doors/lunar_lander/pilots.db`, beside War Dialer's world |
+| **Override** | `DOOR_LL_DATA_DIR` in the door's profile environment |
+| **Terminal** | At least 80x24; the flight pauses below that until the caller enlarges it |
+| **Guests** | A guest call flies against its own copy, thrown away at hang-up |
+| **CPU** | 900 CPU seconds a launch when registered from the Gallery without a profile, instead of the usual 300: real-time flight spends CPU steadily. A profile's own `cpu_seconds` wins |
+
+NetBBS sets the location for a door registered from the Gallery. The door's own
+default, `data/` beside the script, would be inside the installed package, which
+may be read-only and is replaced by every upgrade.
+
+**Backup:** node backups include the records as a checksummed `lunar-lander`
+component, snapshotted with SQLite's backup API. Callers can keep playing while
+it runs. A records file that is not Lunar Lander's, is damaged, is a symbolic
+link or is over 256 MiB stops the backup with an error naming it; move it aside
+to back up the node.
+
+**Restore:** stop the node. The records return to the restored database's own
+`<database>.doors/lunar_lander/` with no option to set. Restoring an archive
+taken without Lunar Lander moves any live records into the rollback directory,
+so they never sit beside a database that did not issue their user IDs.
+
+> [!NOTE]
+> Records kept under a profile's own `DOOR_LL_DATA_DIR` are outside the node
+> backup. Back them up with SQLite's backup API, as the game's own
+> `OPERATIONS.md` describes.
+
+## Running a newer game release
+
+The bundled games release on their own schedule. A NetBBS release bundles
+whichever release of each game is current when NetBBS is released, so a game can
+have a newer release than the copy your NetBBS installed. You can run that newer
+release now, as an ordinary native door, and go back to the bundled copy once a
+NetBBS release catches up.
+
+> [!IMPORTANT]
+> **Check the game's release notes first.** Do this only when they say the
+> game's saved data is unchanged, or that it needs no newer NetBBS. NetBBS's
+> backups read the games' data: War Dialer's world schema, Lunar Lander's
+> records schema and Voidrunner's save layout. A release that changes any of
+> them can make backups refuse the data until a NetBBS release understands
+> it. If the notes say a newer NetBBS is needed, wait for it.
+
+### What changes compared to the bundled copy
+
+NetBBS recognises its bundled copy by the installed path. A copy you install
+anywhere else is a different door to NetBBS, so:
+
+- **Data stays put only if you say where.** Voidrunner is the exception: every
+  launch gets the node's save directory as `VOIDRUNNER_SAVE_DIR`. War Dialer
+  and Lunar Lander need their data path in the profile (below).
+- **Backups follow those paths.** War Dialer's world and Lunar Lander's records
+  are backed up when the profile names the node's own paths. Voidrunner saves
+  are backed up wherever the node keeps them.
+- **Guests are not separated.** A bundled game gives each guest call its own
+  throwaway save. Another copy is played under the shared guest account, so
+  every guest shares one career, world entry or set of records. Set the door's
+  minimum play level above your guest level while it runs.
+- **Resize and CPU come from the profile.** Turn on **Signal door on terminal
+  resize** for Voidrunner, War Dialer and Lunar Lander, which all handle
+  `SIGUSR1`; leave it off for Retro Trivia. Use the CPU limit the game's
+  release asks for (Lunar Lander: 900 seconds).
+- **Game events work as before**, once you switch the outbound hook on for the
+  new door (see [Letting it report game events](#letting-it-report-game-events)).
+
+### Install and register it
+
+**MANUAL — outside NetBBS:**
+
+```sh
+sudo install -d -m 755 -o netbbs -g netbbs /var/games/netbbs/<game>-<version>
+cd /var/games/netbbs/<game>-<version>
+# Download the release's script and SHA256SUMS, e.g. with `gh release download`
+sha256sum -c SHA256SUMS --ignore-missing   # on NetBSD: cksum -a sha256 -c SHA256SUMS
+```
+
+**Inside NetBBS:** create a native door under **Content ▸ Doors**. If the
+release ships a `netbbs.json`, import it with **[J] Import JSON** on the
+Compatibility screen and correct its paths. Otherwise set:
+
+- **Program:** NetBBS's own Python interpreter (the path the Gallery fills in).
+- **Arguments:** the full path to the downloaded script.
+- **Profile environment:** the data path, as an absolute path under the node
+  database's own `.doors` directory, so it is the same data the bundled copy
+  uses and node backups include it:
+
+| Game | Profile environment | Path |
+| --- | --- | --- |
+| Voidrunner | Nothing; don't set `VOIDRUNNER_SAVE_DIR` | NetBBS passes the node's save directory |
+| War Dialer | `WAR_DIALER_DB_PATH` | `<database>.doors/war-dialer.db` |
+| Lunar Lander | `DOOR_LL_DATA_DIR` | `<database>.doors/lunar_lander` |
+| Retro Trivia | Nothing | It keeps no data |
+
+Start the new door at the SysOp's play level, use **Test as SysOp**, then open
+it to callers. Remove the bundled entry, or raise its play level to SysOp, so
+callers see one copy.
+Never run two versions of War Dialer against the same world: older releases
+refuse a world a newer one upgraded.
+
+### Going back to the bundled copy
+
+When a NetBBS release bundles that version or a later one, re-register the
+game from the Gallery, then delete the hand-made door. The data is already in
+the node's own paths, so nothing moves. The bundled copy is never older than
+the data it finds there, because NetBBS bundles the newest release.
 
 ## What is supported, and what has been verified?
 
@@ -525,7 +681,7 @@ the emulator, game and NetBBS itself must not run as root.
 
 ## Register and test inside NetBBS
 
-1. Open **SysOp → Doors**, register a door using the existing draft editor,
+1. Open **Content ▸ Doors** in the SysOp console, register a door using the existing draft editor,
    and initially set its minimum play level to SysOp (255).
 2. Open that door's **Compatibility** screen. Select a setup template or
    import an edited repository JSON file. Templates live in
@@ -839,7 +995,7 @@ files, banners, and the bundled games' worlds — and leaves each door's
 installation directory to you, because that directory is an operator-owned
 game installation which can be far larger than everything else combined.
 
-**SysOp → Operations → Backup → [D]oor installations** turns that off or on
+**Operations ▸ Full backups ▸ Door installations** turns that off or on
 for this node. With it on, every registered door's installation directory is
 copied into each backup. Understand what changes before enabling it:
 
@@ -920,7 +1076,7 @@ yours, exactly as it is for any door you register.
 On a door's screen in the SysOp area, press `[O]utbound`.
 
 1. `[T]urn on`. The door is given a **posting name** derived from its own,
-   ending in `.door` — `Blacksite` posts as `Blacksite.door`. This is a label,
+   ending in `.door` — `Karst41` posts as `Karst41.door`. This is a label,
    not an account: nobody can log in as it, it never appears in the user list,
    and it cannot receive mail. If something already answers to that name the
    door gets a numbered variant instead, and the screen shows you which.
@@ -945,11 +1101,9 @@ responsibility without disturbing the posting name or the allowlist.
 A door's post on a Linked board reaches that board's peers like any other
 post, which is usually the point of automating it. Two things follow:
 
-- **Retracting it is a redaction, not an erasure.** Use `[T]ombstone` on the
-  post — that is the action that reaches the peers. Peers keep a redacted
-  placeholder where the post was; they do not forget it happened. Plain
-  `[D]elete` removes the post here only, and refuses outright once anything
-  replies to it.
+- **Retracting it is a redaction, not an erasure.** Use <kbd>T</kbd> **Take down**
+  on the post, which also reaches the peers. They keep a redacted placeholder
+  where the post was; they do not forget it happened.
 - Peers see the posting name as an ordinary author from your node. The `.door`
   suffix is a convention a reader can recognise, not something a remote node
   verifies.
@@ -971,16 +1125,16 @@ door cannot use up its board posts or the reverse.
   channel, and chat has no way to take a line back — there is no tombstone
   for a chat line as there is for a post. The screen asks you to confirm
   before allowing one.
-- **A channel's moderators can mute the door there.** `/mute Blacksite.door
+- **A channel's moderators can mute the door there.** `/mute Karst41.door
   [duration] [reason]` in the channel stops the door speaking there, for a
-  time or until `/unmute Blacksite.door`, without you having to touch the
+  time or until `/unmute Karst41.door`, without you having to touch the
   allowlist. The mute is announced in the channel and logged like any other,
   and the door's outbound screen shows it next to the channel.
 
 ### Letting it report game events
 
 A door can also report what callers earn in it -- a rank, a top achievement,
-a season's medals, a captured exchange, a perfect round -- and keep a top-ten
+a season's medals, a captured exchange, a perfect round, a new season -- and keep a top-ten
 table. A chat bot such as Baud then announces those in a channel, and answers
 `!top <door>` with the table:
 
@@ -1012,11 +1166,11 @@ what it reported; `[T]urn off` releases the events and the table with the
 rest of the hook.
 
 **What a door reports (door API 5).** `door_info.json` carries
-`outbound.events` while events are on: the five types, `events_per_hour`,
+`outbound.events` while events are on: the six types, `events_per_hour`,
 `title_max` (80) and `standings_rows` (10). A request in the drop directory is
 `{"event": {"type": ..., "user_id": ..., "title": ...}}`, where `type` is
-`rank`, `achievement`, `medal`, `capture` or `perfect`; a `medal` names up to
-three callers as `user_ids`, gold first. A standings snapshot is
+`rank`, `achievement`, `medal`, `capture`, `perfect` or `season`; a `medal` names up to
+three callers as `user_ids`, gold first, and a `season` names nobody. A standings snapshot is
 `{"standings": {"title": ..., "rows": [{"user_id": ..., "value": ...,
 "label": ...}]}}`, at most 10 rows, each replacing the last. The full
 contract, with each type's sentence, the limits and the receipts, is in the
@@ -1398,7 +1552,8 @@ plus 512: 1024 for the default 256 MiB guest.
 **MANUAL — outside NetBBS:** `examples/doors/vm/build-alpine-guest.sh` builds a
 minimal x86_64 Linux guest from Alpine Linux's own packages: its `virt`
 kernel, a static BusyBox, the 9p modules and `examples/doors/vm/init` as the
-guest's PID 1. It installs nothing on the host.
+guest's PID 1. It installs nothing on the host. It needs `curl`, `tar`, `gzip`,
+Python 3 and `pax` or `cpio`; set `PYTHON` if it doesn't find your Python.
 
 ```sh
 sudo -u netbbs sh examples/doors/vm/build-alpine-guest.sh /var/games/netbbs/vm
@@ -1587,6 +1742,12 @@ session until shared-file locking is proven does not apply. `max_sessions: 1`
 on a remote template only means one caller from this BBS at a time; raise it
 to the number of simultaneous callers the provider allows.
 
+When the remote server hangs up, the caller sees "Left ...", as after any
+normal exit. That is also so if the connection breaks off, because a server
+which closes while a keystroke is still under way looks the same as one which
+crashed. The log then has a line "the connection to the remote server broke
+off"; look for it if callers report a game ending by itself.
+
 ### One game per registration: `terminal_type`
 
 The RLogin handshake carries a terminal-type field. NetBBS sends `ansi/<baud>`
@@ -1728,8 +1889,8 @@ Unset `NETBBS_TEST_FOSSIL` to skip the optional licensed driver check.
 Without dosbox-x/nasm the DOS tests skip; a skipped test is not certification.
 The test environment also needs NetBBS's `dev` extra (including the SSH/web
 dependencies): install it manually with `.venv/bin/python -m pip install -e '.[dev]'`
-in a development checkout. Follow the operator guide's NetBSD SSH build
-prerequisites first. The browser JavaScript fixture needs an operator-installed
+in a development checkout. Install the [NetBSD build
+prerequisites](NetBBS-SysOp-Handbook.md#installing-netbbs) first. The browser JavaScript fixture needs an operator-installed
 Node.js (`sudo pkgin install nodejs` on NetBSD, `sudo apt-get install nodejs`
 on Debian); without it that fixture skips. Node.js and NASM are test tools,
 not NetBBS door-runtime requirements.

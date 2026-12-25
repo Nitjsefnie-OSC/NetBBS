@@ -29,6 +29,7 @@ import datetime
 import re
 from dataclasses import dataclass, field
 
+from netbbs.digits import bounded_number
 from netbbs.ftn import FtnFormatError
 from netbbs.ftn.address import FtnAddress, find_address, parse_address
 from netbbs.ftn.chrs import (
@@ -253,12 +254,16 @@ def encode_message(message: FtnMessage) -> PackedMessage:
     )
 
 
+def origin_room(address: FtnAddress) -> int:
+    """How many characters of Origin text fit before ` (address)` with the
+    whole ` * Origin: ` line within FTS-0004's 79 characters."""
+    return max(MAX_ORIGIN_LINE - len(" * Origin: ") - len(f" ({address})"), 0)
+
+
 def build_origin(text: str, address: FtnAddress) -> str:
     """The Origin line's text: `text (address)`, with `text` shortened so the
     whole ` * Origin: ` line stays within 79 characters."""
-    suffix = f" ({address})"
-    room = MAX_ORIGIN_LINE - len(" * Origin: ") - len(suffix)
-    return text[:max(room, 0)].rstrip() + suffix
+    return text[:origin_room(address)].rstrip() + f" ({address})"
 
 
 def format_msgid(address: FtnAddress, serial: int) -> str:
@@ -279,15 +284,13 @@ def parse_net_nodes(text: str) -> list[tuple[int, int]]:
         token = token.split(".", 1)[0].split("@", 1)[0]
         if "/" in token:
             net_text, _, node_text = token.partition("/")
-            if not (net_text.isdigit() and node_text.isdigit()):
+            found, node = bounded_number(net_text, 0xFFFF), bounded_number(node_text, 0xFFFF)
+            if found is None or node is None:
                 continue
-            net = int(net_text)
-            node = int(node_text)
-        elif token.isdigit() and net is not None:
-            node = int(token)
+            net = found
         else:
-            continue
-        if net <= 0xFFFF and node <= 0xFFFF:
+            node = bounded_number(token, 0xFFFF)
+        if net is not None and node is not None:
             entries.append((net, node))
     return entries
 

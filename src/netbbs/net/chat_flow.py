@@ -21,7 +21,7 @@ now.
 
 Every module-level helper function that takes `db: Database` as its own
 first parameter (`_visible_channels_for`, `_authorize_channel_entry`,
-`_meets_live_participation_requirements`, `_chat_author_label`,
+`_live_send_refusal`, `_chat_author_label`,
 `_resolve_message_author`, `_message_author_label`,
 `_render_channel_message`, `_render_scrollback_message`,
 `_own_channel_privileges`, `_render_chat_status_line`,
@@ -80,9 +80,9 @@ from netbbs.rendering.menu import continue_prompt
 from netbbs.activity import follow, is_following, record_channel_seen, unfollow
 from netbbs.attestation import (
     age_gate,
-    format_verified_name_unit,
     get_display_name,
     meets_name_requirement,
+    verified_name_unit,
 )
 from netbbs.auth.renames import ended_session_notice, get_recipient_by_name
 from netbbs.auth.users import (
@@ -91,6 +91,7 @@ from netbbs.auth.users import (
     AuthError,
     User,
     account_still_active,
+    current_account,
     get_user_by_id,
     get_user_by_username,
     list_users,
@@ -133,6 +134,7 @@ from netbbs.chat import (
     has_pending_invitation,
     is_banned,
     is_member,
+    may_enter_without_invitation,
     is_muted,
     kick_user,
     list_channels,
@@ -213,6 +215,7 @@ from netbbs.net.art_pacing import art_speed, art_time_limit
 from netbbs.net.list_art import CHAT_CHANNEL_PICKER, list_slot_fields
 from netbbs.net.color_depth_preference import effective_truecolor
 from netbbs.net.node_theme import effective_accent_color_256, effective_header_color_256
+from netbbs.net.live_access import begin_visit, end_visit
 from netbbs.net.notices import announce
 from netbbs.net.location import crumbs, entered, located
 from netbbs.net.picker import pick_item
@@ -252,6 +255,7 @@ from netbbs.rendering import (
     clear_line,
     clear_screen,
     colored,
+    list_rule,
     menu_key,
     move_cursor,
     reflow,
@@ -508,6 +512,22 @@ def list_visible_channels_for(db: Database, user: User) -> list[Channel]:
     duplicating it, the same reasoning `visible_channels` already
     applies for a Community's page."""
     return _visible_channels_for(db, user)
+
+
+def list_readable_channels_for(db: Database, user: User) -> list[Channel]:
+    """The channels `user` can see whose lines they may also read outside
+    the channel (issue #1623): those `_authorize_channel_entry` and the ban
+    check would let them into now. A members-only channel is listed to
+    everyone at its level, and its lines are for its members and whoever may
+    manage them (issue #1629). A pending
+    invitation doesn't count: it is accepted by entering, not by a search."""
+    return [
+        channel for channel in _visible_channels_for(db, user)
+        if resource_age_gate(db, user, channel) == "pass"
+        and meets_name_requirement(db, user, get_effective_name_requirement(db, channel))
+        and may_enter_without_invitation(db, channel, user)
+        and _check_ban(db, channel, user) is None
+    ]
 
 
 # Display labels for the picker's [O]rder nav trailer -- "Volume" reads
@@ -929,7 +949,7 @@ def _may_enter_quietly(db: Database, channel: Channel, user: User) -> bool:
         return False
     if not meets_name_requirement(db, user, get_effective_name_requirement(db, channel)):
         return False
-    return not channel.members_only or is_member(db, channel, user) or has_pending_invitation(db, channel, user)
+    return may_enter_without_invitation(db, channel, user) or has_pending_invitation(db, channel, user)
 
 
 def _open_room_gate_denial(db: Database, user: User, open_settings: OpenRoomSettings | None) -> str | None:
@@ -1232,7 +1252,8 @@ def _authorize_channel_entry(db: Database, channel: Channel, user: User) -> tupl
     Returns `(True, None)` if entry is allowed (open channel, existing
     member, or a valid pending invitation -- atomically accepted here,
     creating real persistent membership via `accept_invitation`, exactly
-    as `/join` already did), or `(False, message)` otherwise. `message`
+    as `/join` already did, or a SysOp or manager of the channel's members,
+    who enters without being on its list -- issue #1629), or `(False, message)` otherwise. `message`
     distinguishes "never had any claim on this channel" from "had a
     pending invitation, but it stopped being valid" (expired, revoked,
     or lost a race to a concurrent revoke -- see `accept_invitation`'s
@@ -1270,16 +1291,11 @@ def _authorize_channel_entry(db: Database, channel: Channel, user: User) -> tupl
         accepted = accept_invitation(db, channel, user)
     except MembershipError:
         accepted = False
-    if accepted:
+    if accepted or may_enter_without_invitation(db, channel, user):
         return True, None
     if had_invitation:
         return False, "That invitation is no longer valid."
     return False, "You are not authorized to enter that channel."
-
-
-_NO_LONGER_QUALIFIES_MESSAGE = (
-    "You no longer meet this channel's participation requirements. Returning to the channel picker."
-)
 
 
 def _fresh_channel(db: Database, channel: Channel) -> Channel | None:
@@ -1328,54 +1344,34 @@ def _record_presence_event(db: Database, channel: Channel, user: User, kind: str
 
 
 def _live_send_refusal(db: Database, channel: Channel, user: User) -> str | None:
-    """Why `user` may not send into `channel` right now, or `None` if they
-    may: the channel is gone (issue #716), or they no longer meet its
-    participation requirements (`_meets_live_participation_requirements`).
-    Either way the caller is returned to the channel list, and the reason
-    is carried there -- written here it would be cleared with the chat
-    screen."""
-    if not _channel_still_open(db, channel):
-        return _channel_closed_message(channel)
-    if not _meets_live_participation_requirements(db, channel, user):
-        return _NO_LONGER_QUALIFIES_MESSAGE
-    return None
+    """Why `user` may not be in `channel` as it is stored now, or `None`
+    (GitHub issue #64 point 5, issue #1625): it is gone, or they no longer
+    meet what `_authorize_channel_entry` asks on the way in -- its level, its
+    age and verified-name requirements, its member list. Settings, grants,
+    memberships and verifications all change while a session sits in
+    `_chat_loop`, which holds one `channel` snapshot throughout.
 
-
-def _meets_live_participation_requirements(db: Database, channel: Channel, user: User) -> bool:
-    """
-    Re-checks the age/name-verification gates a long-lived chat
-    session's `channel` snapshot can drift out of sync with (GitHub
-    issue #64 point 5) — `_authorize_channel_entry` only
-    ever runs once, at join time, but a channel's (or its Community's)
-    `min_age`/`name_requirement` can change, or a name/age attestation
-    can be revoked/replaced (design doc §18), while a session sits in
-    `_chat_loop` for arbitrarily long. Called by `send_loop`'s
-    ordinary-message branch and `_handle_me`, immediately before either
-    accepts a send — the two paths whose broadcast now carries
-    verified-name styling (`_chat_author_label`).
-
-    Re-fetches `channel` fresh via `_fresh_channel` (by `channel_id`) rather than
-    trusting the frozen snapshot passed in — acting on a stale snapshot
-    here specifically risks letting a since-disqualified speaker keep
-    posting under styling that claims a verification they no longer
-    hold, not just showing a stale topic/description.
-
-    Only re-checks name/age — level, ban, and members-only access
-    already have their own live enforcement (kick/ban immediately
-    evicts a live session; nothing in this codebase revokes level or
-    membership out from under one). Name/age verification is the one
-    gate that can silently stop being satisfied with no corresponding
-    live eviction, since an attestation is a mutable row a verifier can
-    revoke or replace at any time.
-    """
+    Asked when a SysOp stores such a change (`live_access.recheck_visits`)
+    and before each line the caller enters, for a change no push reaches.
+    Either way the caller is returned to the channel list and the reason is
+    carried there -- written here it would be cleared with the chat screen."""
     current = _fresh_channel(db, channel)
     if current is None:
-        # Issue #683: the channel was hidden (or deleted) while this session
-        # sat in it. Nothing more is sent into it.
-        return False
-    return meets_resource_age(db, user, current) and meets_name_requirement(
-        db, user, get_effective_name_requirement(db, current)
-    )
+        return _channel_closed_message(channel)
+    # The level stored now: a session holds its own until the main menu.
+    account = current_account(db, user) or user
+    unmet = f"You no longer meet the requirements of #{channel.name}"
+    if not meets_level(account, current.min_level):
+        return f"{unmet}: it is not open to your access level."
+    age = resource_age_gate(db, account, current)
+    if age != "pass":
+        return f"{unmet}. " + age_verification_refusal("It") if age == "unverified" else f"{unmet}: it has an age limit."
+    if not meets_name_requirement(db, account, get_effective_name_requirement(db, current)):
+        return f"{unmet}. " + name_verification_refusal("It")
+    # A pending invitation lets them back in, so it lets them stay.
+    if not may_enter_without_invitation(db, current, account) and not has_pending_invitation(db, current, account):
+        return f"{unmet}: it is for its members only."
+    return None
 
 
 #: What a caller is told about a channel whose name requirement they do
@@ -1479,7 +1475,7 @@ def _channel_description(hub: ChatHub, channel: Channel, needs_name: set[int] | 
     return f"{base} ({online} online)".strip()
 
 
-def _chat_author_label(db: Database, channel: Channel, user: User) -> str:
+def _chat_author_label(db: Database, channel: Channel, user: User, *, verified_name: str | None) -> str:
     """
     `chat_stream_label(db, user)` — the alias-or-username presentation
     form, design doc, deliberately untouched by this function —
@@ -1489,6 +1485,12 @@ def _chat_author_label(db: Database, channel: Channel, user: User) -> str:
     `verified_and_displayed`: the chat-specific composition of the
     anti-forgery display for the live message stream (GitHub issue #64).
 
+    The unit shows `verified_name`, the name frozen on the line when it
+    was written (`ChannelMessage.author_verified_name`, design doc §5.5),
+    not the account's current attestation: a later verification never
+    badges an old line, and a revocation never unbadges one. Whether to
+    show it is still the channel's current requirement.
+
     Deliberately its own function here in the net layer, not folded
     into `chat_stream_label` itself or into `netbbs.attestation.
     format_name_for_resource`: `chat_stream_label`'s one job is the
@@ -1497,7 +1499,7 @@ def _chat_author_label(db: Database, channel: Channel, user: User) -> str:
     chat/Communities policy it has no other reason to carry.
     `format_name_for_resource` doesn't transfer directly either, since
     chat's primary name may be a nick, not `display_name` — this reuses
-    that function's own extracted primitive, `format_verified_name_unit`,
+    that function's own extracted primitive, `verified_name_unit`,
     rather than either duplicating the coloring or trying
     to parse a fully-composed string back apart.
 
@@ -1508,15 +1510,21 @@ def _chat_author_label(db: Database, channel: Channel, user: User) -> str:
     well; `/whois` still supplies it on demand.
     """
     ordinary = chat_stream_label(db, user)
-    verified_unit = format_verified_name_unit(
-        db, user, name_requirement=get_effective_name_requirement(db, channel)
-    )
+    verified_unit = _frozen_verified_unit(db, channel, verified_name)
     if verified_unit is None:
         return ordinary
     if get_nick(db, user) is not None:
         return f"{ordinary} {verified_unit}"
     primary = sanitize_text(get_display_name(db, user) or user.username)
     return f"{primary} {verified_unit}"
+
+
+def _frozen_verified_unit(db: Database, channel: Channel, verified_name: str | None) -> str | None:
+    """The trusted `(=...=)` unit for a line's frozen `verified_name`, or
+    `None` when it has none or `channel` no longer displays verified names."""
+    if verified_name is None or get_effective_name_requirement(db, channel) != "verified_and_displayed":
+        return None
+    return verified_name_unit(verified_name)
 
 
 def _resolve_message_author(db: Database, message: ChannelMessage) -> User | None:
@@ -1560,12 +1568,13 @@ def _message_author_label(
     The author label to show for one `ChannelMessage` of kind
     `"message"`/`"action"`/`"join"`/`"leave"` — resolves the *current*
     live account behind `message.author_label` and renders it through
-    `_chat_author_label` (current nick/alias, current verified-name
-    unit if `channel` currently calls for one) when possible, exactly
-    the same whether this is a live event or scrollback replay (GitHub
-    issue #64) — there's no per-message alias/attestation
-    snapshot, matching the existing "replay shows current presentation"
-    behavior `chat_stream_label`'s own docstring already establishes.
+    `_chat_author_label` (current nick/alias, and the verified-name unit
+    frozen on the line if `channel` currently calls for one) when
+    possible, exactly the same whether this is a live event or scrollback
+    replay (GitHub issue #64). The alias is live, matching the "replay
+    shows current presentation" behavior `chat_stream_label`'s own
+    docstring establishes; the attested name is the line's (design doc
+    §5.5), since a badge says who was verified when they spoke.
 
     Falls back to the sanitized *stored* label, with no `VERIFIED_COLOR`
     styling at all, if the account can no longer be resolved — a stored
@@ -1580,7 +1589,7 @@ def _message_author_label(
     author = _resolve_message_author(db, message)
     if author is None:
         return sanitize_text(message.author_label)
-    return _chat_author_label(db, channel, author)
+    return _chat_author_label(db, channel, author, verified_name=message.author_verified_name)
 
 
 def _link_author(db: Database, message: ChannelMessage) -> tuple[str, str] | None:
@@ -1639,12 +1648,15 @@ def _speaker_label(
         if author is None:
             middle = colored(sanitize_text(message.author_label), fg_color=color, bold=self_message)
         else:
-            middle = _local_speaker_name(db, channel, author, color=color, self_message=self_message)
+            middle = _local_speaker_name(
+                db, channel, author, verified_name=message.author_verified_name,
+                color=color, self_message=self_message,
+            )
     return colored("<", fg_color=MUTED_COLOR) + middle + colored(">", fg_color=MUTED_COLOR)
 
 
 def _local_speaker_name(
-    db: Database, channel: Channel, author: User, *, color: int, self_message: bool
+    db: Database, channel: Channel, author: User, *, verified_name: str | None, color: int, self_message: bool
 ) -> str:
     """`_chat_author_label`'s composition, styled for `_speaker_label`.
 
@@ -1654,9 +1666,7 @@ def _local_speaker_name(
     the same weight, readers could not tell which of the two was the alias
     (issue #899)."""
     nick = get_nick(db, author)
-    verified_unit = format_verified_name_unit(
-        db, author, name_requirement=get_effective_name_requirement(db, channel)
-    )
+    verified_unit = _frozen_verified_unit(db, channel, verified_name)
     if nick is not None:
         name = colored(
             sanitize_text(nick), fg_color=color if self_message else NICK_COLOR, bold=self_message
@@ -2135,9 +2145,8 @@ async def _deliver_remote_scrollback_snapshot(
             fg_color=MUTED_COLOR,
         )
     )
-    rule_char = "─" if unicode_style else "-"
     divider_color = 238 if truecolor else RULE_COLOR
-    await deliver(colored(rule_char * min(terminal_width, 78), fg_color=divider_color))
+    await deliver(list_rule(terminal_width, unicode_style=unicode_style, color=divider_color))
 
 
 # -- command dispatch (design doc §13) ------------------------
@@ -3542,6 +3551,14 @@ async def _kick_live_sessions(hub: ChatHub, channel: Channel, target: User, *, r
         await hub.send_to(channel.name, participant_id, _KickNotice(reason=reason), priority=True)
 
 
+async def put_out_former_member(lane: DatabaseLane, hub: ChatHub, channel: Channel, target: User) -> None:
+    """Force out `target`'s sessions in `channel` once they are off its
+    member list and may no longer be there (`/revokeaccess`, and the
+    channel's member list in the SysOp console)."""
+    if not await lane.run(may_enter_without_invitation, channel, target):
+        await _kick_live_sessions(hub, channel, target, reason="removed")
+
+
 async def _door_named(ctx: ChatCommandContext, name: str):
     """`(door, label)` when a moderation command names a door, else `None`.
 
@@ -3966,11 +3983,8 @@ async def _handle_me(ctx: ChatCommandContext, args: str) -> ChatAction | None:
         await _show_usage(ctx.session, "me")
         return
 
-    # GitHub issue #64: a long-lived session's meets_name_requirement()
-    # was only ever checked once, at channel entry -- re-checked here
-    # (and in send_loop's plain-message branch) against the *current*
-    # policy/attestation state before accepting the send. See
-    # _meets_live_participation_requirements's own docstring.
+    # GitHub issue #64: asked again right before the send, as in
+    # send_loop's plain-message branch.
     refusal = await ctx.lane.run(_live_send_refusal, ctx.channel, ctx.user)
     if refusal is not None:
         announce(ctx.session, refusal, tone="muted")
@@ -5244,7 +5258,9 @@ async def _handle_revokeaccess(ctx: ChatCommandContext, args: str) -> None:
     `members_only`) channel's own membership grant is a lesser, purely
     persistent-access concept -- revoking it there doesn't eject anyone
     still present, matching `/kick`'s existing role as the separate,
-    general-purpose "remove someone right now" action for that case."""
+    general-purpose "remove someone right now" action for that case. Nor
+    is a SysOp or manager put out, who may be there without being on the
+    list (issue #1629)."""
     target_name = args.strip()
     if not target_name:
         await _show_usage(ctx.session, "revokeaccess")
@@ -5262,8 +5278,7 @@ async def _handle_revokeaccess(ctx: ChatCommandContext, args: str) -> None:
         )
         return
 
-    if ctx.channel.members_only:
-        await _kick_live_sessions(ctx.hub, ctx.channel, target, reason="removed")
+    await put_out_former_member(ctx.lane, ctx.hub, ctx.channel, target)
 
     await ctx.session.write_line(
         colored(f"Revoked {sanitize_text(target.username)}'s access to this channel.", fg_color=MUTED_COLOR)
@@ -5977,9 +5992,7 @@ def _render_chat_status_line(
 
     Re-fetches `channel` fresh via `_fresh_channel` (by `channel_id`) rather than
     trusting the frozen snapshot passed in -- the same reasoning
-    `_meets_live_participation_requirements` already applies, and
-    exactly the gap its own docstring flags ("not just showing a stale
-    topic/description"): `_chat_loop` holds one `channel` snapshot for
+    `_live_send_refusal` applies: `_chat_loop` holds one `channel` snapshot for
     the session's whole lifetime, so without this, a topic changed via
     `/topic` mid-session would never appear here until the channel was
     re-joined, even though `/topic` with no arguments (which already
@@ -6678,9 +6691,15 @@ async def _chat_loop(
             height=int(getattr(session, "terminal_height", 24) or 24), level=int(user.user_level),
         )
     queue = hub.join(channel.name, participant_id)
+    # Issue #1625: settings that shut this caller out reach them at once.
+    visit = begin_visit(
+        session, lane.path, lambda db: _live_send_refusal(db, channel, user),
+        put_out=lambda reason: hub.put_out(channel.name, participant_id, reason),
+    )
     # Issue #716: set when this channel was closed under the caller, which
-    # sends them back to the channel list rather than out of chat.
-    closed = {"closed": False}
+    # sends them back to the channel list rather than out of chat. `leaves`:
+    # the others are told they left, which a channel that is gone owes nobody.
+    closed = {"closed": False, "leaves": True}
     # Whether Link peers were told this caller joined, so they are told of a
     # leave only then (a close before the join announcement owes them none).
     announced = {"live_join": False}
@@ -6765,10 +6784,11 @@ async def _chat_loop(
                     fg_color=MUTED_COLOR,
                 )
             )
-            rule_char = "─" if unicode_style else "-"
+            # Under the history as wide as its lines run, short of the
+            # terminal's last column (`list_width`).
             divider_color = 238 if truecolor else RULE_COLOR
             await session.write_line(
-                colored(rule_char * min(session.terminal_width, 78), fg_color=divider_color)
+                list_rule(session.terminal_width, unicode_style=unicode_style, color=divider_color)
             )
         if scrollback:
             # Issue #56: viewing this channel's scrollback advances
@@ -6778,12 +6798,13 @@ async def _chat_loop(
             await lane.run(record_channel_seen, user, channel, scrollback[-1])
 
         await session.write_line(f"\r\n{status_badge('LIVE', tone='success', unicode_style=unicode_style)} Joined {channel_label}. Type {quit_hint}.")
-        recorded_join = await lane.run(_record_presence_event, channel, user, "join")
+        refusal = await lane.run(_live_send_refusal, channel, user)
+        recorded_join = None if refusal else await lane.run(_record_presence_event, channel, user, "join")
         if recorded_join is None:
-            # Issue #716: closed after this caller was let in but before
-            # `hub.join` made them reachable by `ChatHub.close_channel`.
-            closed["closed"] = True
-            announce(session, _channel_closed_message(channel), tone="muted")
+            # Issues #716, #1625: closed, or closed to this caller, after they
+            # were let in but before `hub.join` made them reachable.
+            closed.update(closed=True, leaves=False)
+            announce(session, refusal or _channel_closed_message(channel), tone="muted")
             discard_buffered_input = getattr(session, "discard_buffered_input", None)
             if discard_buffered_input is not None:
                 # Typed during a slow entry, it would drive the picker.
@@ -7073,8 +7094,9 @@ async def _chat_loop(
                 if isinstance(message, ChannelClosed):
                     # Issue #716: the SysOp deleted, hid or retired this
                     # channel. Back to the channel list, which says why.
-                    closed["closed"] = True
-                    announce(session, _channel_closed_message(channel), tone="muted")
+                    closed.update(closed=True, leaves=message.reason is not None)
+                    # Or it is closed to this caller alone (issue #1625).
+                    announce(session, message.reason or _channel_closed_message(channel), tone="muted")
                     return
                 if isinstance(message, ChannelMessage):
                     # GitHub issue #64: join/leave/message/action
@@ -7367,15 +7389,16 @@ async def _chat_loop(
                                 fg_color=MUTED_COLOR,
                             ))
                             continue
-                        if line.startswith("/") and command_word != "quit" and not await lane.run(
-                            _channel_still_open, channel
-                        ):
-                            # Issue #716: closed where no push reached this
-                            # session (the standalone admin CLI). Commands
-                            # write to the channel too (/nick, /topic, ...),
-                            # and a deleted row fails their insert.
-                            announce(session, _channel_closed_message(channel), tone="muted")
-                            return _ToPicker()
+                        if command_word != "quit":
+                            # Issues #716, #1625: closed, or closed to this
+                            # caller, where no push reached the session (the
+                            # standalone admin CLI). Commands write to the
+                            # channel too (/nick, /topic, ...), and a deleted
+                            # row fails their insert.
+                            refusal = await lane.run(_live_send_refusal, channel, user)
+                            if refusal is not None:
+                                announce(session, refusal, tone="muted")
+                                return _ToPicker()
                         if line.startswith("/"):
                             ctx = command_context(pinned=pinned_height is not None)
                             action = await _dispatch_command(ctx, line)
@@ -7486,7 +7509,7 @@ async def _chat_loop(
                         # GitHub issue #64: re-checked here against
                         # the *current* channel/Community policy and the
                         # user's *current* attestation, not just at channel
-                        # entry -- see _meets_live_participation_requirements.
+                        # entry -- see _live_send_refusal.
                         refusal = await lane.run(_live_send_refusal, channel, user)
                         if refusal is not None:
                             announce(session, refusal, tone="muted")
@@ -7809,6 +7832,7 @@ async def _chat_loop(
         # chat session's own lifetime would let a later out-of-band
         # notice call back into closures capturing this session's own
         # now-defunct `lock`/`live_buffer`/`channel`/`user`.
+        end_visit(visit)
         session.pinned_notice_hook = None
         session.chat_bell_hook = None
         session.line_transcript = None
@@ -7888,7 +7912,7 @@ async def _chat_loop(
         # reopened MRC room, whose id is derived from its name) landing
         # before this unwinds must not gain a leave either.
         recorded_leave = (
-            None if closed["closed"] else await lane.run(_record_presence_event, channel, user, "leave")
+            await lane.run(_record_presence_event, channel, user, "leave") if closed["leaves"] else None
         )
         if recorded_leave is not None:
             await hub.broadcast(channel.name, recorded_leave, exclude={participant_id})

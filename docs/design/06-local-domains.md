@@ -265,7 +265,8 @@ the question and the body introduces it.
 ### 6.2 File areas
 
 Local file metadata lives in SQLite; file bytes use content-addressed filesystem
-storage. Areas support permissions, moderation, expiry, and two transfer paths
+storage. A file is written elsewhere and renamed into place, so a write that
+failed is never taken for the content later (issue #1619). Areas support permissions, moderation, expiry, and two transfer paths
 (issue #475).
 
 **Zmodem** on byte-capable transports, for terminals that implement it —
@@ -286,7 +287,10 @@ and error recovery; the receiver asks for data again after a CRC error or a
 frame at the wrong offset, up to a fixed number of times. A transfer ends with
 ZFIN both ways and `OO`, and what the terminal still sends is read off the line
 so it can't arrive as keystrokes. Five Ctrl-X from the caller cancel; a
-transfer NetBBS gives up on sends CAN×10, BS×10 so the terminal stops too.
+transfer NetBBS gives up on sends `*`, CAN×10, BS×11 so the terminal stops too:
+`sz`, once it has read a second ZRINIT, ignores everything before the next `*`.
+A byte that is already buffered is read without yielding, so an upload gives
+everyone else a turn every 256 bytes, and one timer watches a whole subpacket.
 Deliberately left out: sending with CRC-32 (not asked for, since TCP already
 checks every byte), run-length encoding, compression, encryption, remote
 commands, and more than one file per transfer (later files in a batch get
@@ -388,7 +392,8 @@ input, extraction reads the member from the tool's stdout and never writes to
 disk, passes argv lists with a fixed member name and no shell, applies POSIX
 CPU/memory/process rlimits, bounds the read and the wall clock, and kills and
 reaps on every exit path. No archive, no DIZ, no unpacker, or a corrupt member
-are all "no description", never a failed upload.
+are all "no description", never a failed upload. The same sandbox opens FTN mail bundles in
+these formats (§6.8, "Mail bundles").
 
 Every description, whether extracted, typed, or carried in a peer's
 `file_descriptor`, is stored as plain text. Whole ANSI escape sequences are
@@ -416,6 +421,15 @@ keeps a listing page bounded), and within the same byte ceiling §11.2's
 `file_descriptor` accepts, so a locally valid description is always one Link
 can carry. The area listing renders every line of it, because a DIZ's line
 layout is content.
+
+The area listing follows §3.6. It is a table (number, filename, size, date,
+uploader) in display-width columns. Near its minimum the uploader column gives
+way before the filename, because the filename is what a caller reads a file
+list for. Below 60 columns, the width the board and mail lists switch at
+(§6.1, §6.4), a row becomes prose: "[01] name -- size, uploader". The filename
+keeps its end and extension, the size follows, and the uploader takes what is
+left. The date is dropped first, and the uploader goes before the size (issue
+#1452).
 
 ### 6.3 Real-time chat
 
@@ -611,7 +625,7 @@ protocol is `docs/NetBBS-bot-api.md`. What a caller sees of one:
   announcements and other unprompted lines stay one line (§16, issue #1373).
 - **Door game results.** A bot granted a door as an event source may announce
   what callers earn there -- a rank, a top-tier achievement, a season's
-  medals, a capture, a perfect round -- in a line NetBBS words, such as
+  medals, a capture, a perfect round, a new season -- in a line NetBBS words, such as
   `Nib reached Merchant Captain in Voidrunner.` `!top <door>` answers the
   door's own top ten. Both name only callers whose profile switch "Game
   results announced in chat" is on (the default), and only for doors every
@@ -739,6 +753,9 @@ way `/leave` ends them. A closed channel gets no `leave` line: a deleted one has
 nowhere to hold it, and a hidden one keeps its scrollback exactly as it was for
 Restore. A close the running node cannot push (the standalone admin CLI) is
 caught by the session itself the next time it sends, with the same result.
+
+A single caller who no longer meets the channel's entry rules is moved out the
+same way, told which one it is (§5.1, issue #1625).
 
 ### 6.4 Personal mail
 
@@ -1971,9 +1988,14 @@ capability from the item picker's simple, per-call substring name match
   silently, consistent with this project's "fail clearly" convention;
 - **authorization**: a search result set passes through the exact same
   visibility rules (level/age/Community gates for boards and file areas,
-  `netbbs.net.chat_flow.list_visible_channels_for` for channels) normal
+  `netbbs.net.chat_flow.list_readable_channels_for` for channels) normal
   browsing already enforces — search can never be a side-channel that
-  reveals a restricted resource's existence or content;
+  reveals a restricted resource's existence or content. A channel being
+  listed is not enough: its lines are found only by a caller who could enter
+  it now (membership, verified age and name, no ban), and a pending
+  invitation does not count, since searching accepts nothing. Posts and files
+  past their age limit are left out by the query itself, whether or not a
+  visit has marked them expired yet (issue #1623);
 - **privacy, explicit**: a user's search query text is never transmitted to
   any peer or broadcast over Link, by default and without exception in this
   design. Searching a Linked board only ever searches this node's own
@@ -2098,7 +2120,11 @@ records why:
    pip runs as an owned subprocess, bounded at 900 seconds, and only the tail
    of its output is kept, for the failure screen. A fresh interpreter then
    reports the installed version. Anything other than the target counts as a
-   failed install.
+   failed install. The new version then reads the configuration this node was
+   started with, file and command line, because it may refuse what the old one
+   accepted (issue #1630). If it does, the node is not restarted: it keeps
+   running, and the SysOp is told what to correct before restarting the
+   service.
 4. **Restart.** The node records the install, then does one of two things:
    - It shuts down gracefully: callers are warned and the configured delay
      applies. It then exits with status 75, so the service manager starts the
@@ -2156,22 +2182,56 @@ A node can join FidoNet or an FTN othernet (fsxNet, AgoraNet, Micronet, ...)
 as an ordinary FTN node. The node carries echomail on boards and netmail in
 Mail. This is a **gateway at the boundary**. Link's protocol, events and trust
 model do not change, and FTN content never enters them. Decisions and the
-alternatives rejected for each are in §16, "Issue #166".
+alternatives rejected for each are in §16, "Issue #166". Stage A of the FTN
+round (§16, "Issue #1154", tracker #1461, planned for v7.36) adds file
+echoes, FileFix and the robot rules, the nodelist from a file echo, echo-list
+import, unknown echoes and the held-item actions. They are described below as
+they are to be built, and so are stage B's netmail extras: file attach,
+crash and hold flavours, and bounces (#1470-#1472), and stage C's file
+requests (#1475). Stage D's points and the hub -- its records, sessions,
+transit netmail, echomail fan-out, AreaFix/FileFix server and TIC
+forwarding (#1478, #1479) -- are under "Points and downlinks", and its
+publishing (#1480) under "Publishing". The round's later stages are
+listed under "Planned" at the end of this section.
 
 **Networks.** A SysOp adds one network record per FTN network:
 
 - the network's name and 5D domain;
 - this node's address in it (`zone:net/node`, or `.point` for a point);
-- the uplink's address and its BinkP `host:port`;
+- the uplink's address and its BinkP `host:port`, and whether it is called
+  over TLS;
 - the session password, plus optional packet and AreaFix passwords;
+- the robots' names, `AreaFix` and `FileFix` by default, and an optional
+  FileFix password, which falls back to the AreaFix password when empty;
+- the TIC password for file echoes;
+- the nodelist echo and the nodelist's file name, with an optional diff file
+  name;
+- whether netmail no account here can take is returned to its sender (on by
+  default), the file area files sent with netmail are stored in (none by
+  default, which holds them), and whether held netmail is given to a caller
+  without a password (off by default);
 - the poll interval, and whether this node answers incoming calls.
 
 Every network is off until the SysOp enables it, and settings take effect
 without a restart, as MRC's do (§6.3).
 
-**Transport: native BinkP, both directions.** The node speaks binkp/1.0
-(FTS-1026) in-process, with CRAM-MD5 (FTS-1027) and NR mode (FTS-1028). Two
-roles:
+A new network starts from a template the SysOp picks: fsxNet, nixNet, FidoNet
+or Blank (issue #1517; §16, "Issue #1395", Decisions 10-12).
+- **What a template fills.** Only the unsaved draft, and only the network's
+  public facts: name, domain, robot names, the nodelist echo and file names.
+  It fills an uplink and host only where the network has one documented public
+  entry hub.
+- **What it never does.** It never fills a password, pin, path, this node's
+  address or a listener value. It never switches anything on, and never turns
+  "secure links only" off.
+
+QWKnet's [C]reate works the same way, with DOVE-Net as its only template
+(§6.11).
+
+**Transport: native BinkP, both directions.** The node speaks binkp/1.1
+(FSP-1024) in-process, with multiple batches, falling back to binkp/1.0
+(FTS-1026) with a mailer that doesn't offer them, and with CRAM-MD5 (FTS-1027)
+and NR mode (FTS-1028) for receiving. Two roles:
 
 - **Originating.** The node polls each network's uplink on its interval, at
   least once a day, as hubs ask, and calls out sooner when mail is waiting.
@@ -2187,11 +2247,459 @@ roles:
   - **Limit.** At most a few calls run at once; another caller is told the
     node is busy (`M_BSY`).
 
+**IPv6** (issue #1467). The node dials a host name over IPv6 or IPv4,
+whichever answers first (RFC 8305 "happy eyeballs"). An IPv6 address is
+written in brackets with a port, `[2001:db8::1]:24554`, in the uplink's host
+and in a nodelist's `IBN` and `INA` flags (FTS-5004); a port written into the
+uplink's host becomes its port. The node answers on every address, IPv6 and
+IPv4, unless the SysOp names the addresses (`ftn_listen_host`, one or more IP
+addresses): in the network editor's Transport section, or with
+`python -m netbbs.admin ftn-listen --host`. These settings and the answer
+ports are node-wide, like the answer port.
+
+**BinkP over TLS** (issue #1468). FTN has no certificate authority of its
+own, and the hubs that offer BinkP over TLS ("binkps", usually port 24553)
+mostly use self-signed certificates. TLS therefore adds privacy on the wire
+and nothing to authentication, which stays CRAM-MD5 and the secure/unsecure
+rules above, unchanged inside TLS.
+
+- **Calls out.** A network's **Call over TLS** is off, *pinned* or
+  *verified*:
+  - **Pinned** is trust on first use, as SSH does it. The first call that
+    completes stores the hub's certificate's SHA-256 fingerprint, and a later
+    call meeting another certificate is refused before any BinkP frame moves,
+    with the new fingerprint in the error. The SysOp clears the pin after the
+    hub renews its certificate, or pastes the fingerprint the hub published.
+    Changing the uplink's host lets a learned pin go.
+  - **Verified** checks the system's certificate authorities and the host
+    name, for a hub with a public certificate.
+
+  Direct netmail calls stay plain: a nodelist says nothing of TLS.
+- **Calls in.** An optional TLS answer port beside the plain one, with a
+  certificate file and an optional key file the SysOp names (NetBBS's web
+  listener has no certificate of its own: it sits behind a reverse proxy).
+  A caller's certificate is never asked for. When the files can't be loaded,
+  the plain port goes on answering and the status screen says why.
+
+Rejected: verifying against certificate authorities by default, which fails
+against nearly every hub's self-signed certificate; and TLS without any
+check, which a man in the middle defeats as easily as no TLS. CRAM-MD5 proves
+this node to the hub, not the hub to this node, so the pin is what tells a
+caller it reached the hub it reached before.
+
+**Multiple batches** (issue #1469). A session is binkp/1.1 multi-batch when
+the remote's `VER` says binkp/1.1 or later, or it sends `OPT MB`; this node
+always sends both. A batch is over once both sides have sent `M_EOB` and
+every file sent in it is confirmed. In multi-batch mode a batch in which
+either side sent a file is followed by another, and the session ends after a
+batch in which neither did. Before each batch after the first, the session
+asks a hook (`batch_hook` on the mailer and the listener) for more files,
+telling it what the remote sent since: file requests (below) are answered
+this way, in the same call. A remote that claims binkp/1.1 but hangs up
+between batches, with nothing outstanding, has completed the call. Every
+bound holds across batches, per session: files, bytes, the idle, handshake
+and session timeouts, and at most 64 batches.
+
+ND/NDA, binkd's no-dupes mode, is never offered, so it is never in force. It
+is not an FTSC document (FTS-1029 is data-frame compression, FSP-1024's ND
+section is empty), and its guarantee rests on both sides keeping, across
+sessions, a record of each file whose transfer is not yet settled -- state
+this node does not keep, and which an implementation tested only against
+itself could get wrong in the direction that loses mail. Duplicates are absorbed as before: a message
+is marked sent only on `M_GOT`, and the tosser's dupe check drops a repeat.
+ND is **not planned** (#1493, closed 2026-10-24). The duplicate it prevents
+is already dropped by the message and TIC dupe checks, so it would save only
+the rare re-sent file, and building it safely would need binkd's semantics
+from its source and an interop rig with real binkd. Peers negotiate options,
+so none needs it. A network that ever *requires* ND would be a new issue.
+
+**A call that fails part way** keeps what moved before it failed. Each file
+received whole was confirmed to the remote, which let go of it, so it is
+tossed; a packet the remote confirmed marks its messages sent. The status
+screen shows the failure with what moved.
+
 No external mailer or tosser is needed or supported. Packets are Type 2+
 (FSC-0048) when written, and Type 2, 2+ or FSC-0039 are accepted when read.
-Bundles are ZIP, identified by content rather than by name. Outbound mail is
+Bundles are identified by content rather than by name. Outbound mail is
 queued in the database, modelled on §13.7's work items, not in BSO
 directories.
+
+**Mail bundles** (issue #1477; §16, "Issue #1154", Decision 16).
+
+- **ZIP** is opened in-process.
+- **LHA, ARC, 7-Zip and RAR**, and ARJ, are opened by the sandboxed external
+  tools that read `FILE_ID.DIZ` (§6.2), shared as `netbbs.files.extract`.
+  Installing a tool is the opt-in, as for DIZ reading:
+  - LHA: `lha`, else 7-Zip;
+  - ARC: `nomarch` (7-Zip has no ARC support);
+  - 7-Zip and ARJ: `7z`, `7za` or `7zz`;
+  - RAR: `unrar`, else 7-Zip.
+- **How a tool reads a bundle.** The tool lists the archive first. ARC has no
+  tool that lists reliably, so its 29-byte headers are walked instead. Then
+  each member is read from the tool's stdout, one run per member, and
+  nothing is extracted to disk. The tool runs in a private temporary folder
+  under the DIZ sandbox: rlimits on POSIX, no shell, bounded output, and a
+  kill and reap on every exit path. For ARC, `nomarch -p` prints every
+  member, and the output is split by the sizes the headers give.
+- **Limits.** A ZIP's limits apply: 256 members, 64 MiB unpacked in all, and
+  members returned by base name. Two more apply to a tool-read bundle:
+  - a member must come out at the size the listing gives, because 7-Zip
+    prints nothing, and still succeeds, for a name it can't find;
+  - a member name that isn't printable ASCII, contains `*?[]`, starts with
+    `-`, has no file name, or is a link refuses the whole bundle. A tool
+    could read such a name as a wildcard or an option, and FTN bundles hold
+    8.3 names, so nothing real is refused.
+- **Without a tool, or when one fails,** the bundle is held whole, waiting
+  for a TIC, with the reason. A missing tool's reason names the tools and
+  their pkgsrc packages. [R]elease on a held file opens it as a bundle, so
+  the SysOp can install the tool and then toss what waited.
+- **Nodelist archives** in these formats are opened the same way, on the
+  database lane, which a nodelist's rare arrival can afford.
+- **Outbound.** A network's **Bundle outgoing mail** setting (`off`, the
+  default, or `zip`) puts the session's packet into a ZIP. The ZIP is named
+  by FTS-5005: the net and node differences in hex, the weekday, and a
+  sequence character (`00000063.we4`). The sequence moves on per bundle and
+  is kept per network, so two calls on one day don't reuse a name. Messages
+  are marked sent only when the remote confirms (`M_GOT`) the bundle.
+
+**Outbound files** (issues #1470 and #1471). Files wait for a session in a
+queue of their own, beside the queued messages, and every session takes
+both from one place, `netbbs.ftn.outbound`. The queue is general: a
+netmail's attached files, hatched files with their TICs and file requests
+use it.
+
+- **A queued file** is a file area entry, read from its stored content, or
+  a file on disk. It is sent under a name BinkP's safe-name rule leaves
+  alone, on a route (`uplink`, or `direct` to a node, a point by its boss)
+  and a flavour, as a message is.
+- **Once it is sent**, its row goes. A file on disk can be kept, deleted or
+  cut to nothing (BSO's `^` and `#`), but only in the node's own spool
+  folder; a file area entry is always kept.
+- **Bounds.** At most 200 files wait per network, and more are refused. A
+  session carries at most 256 MiB of them, the same bound as what a session
+  receives, and leaves the rest for the next.
+- **A file that is gone** (deleted, unapproved, or over 64 MiB) when its
+  session starts is dropped with a node-log line, and the netmail's sender
+  is told by a letter from the BBS.
+- **The session interface.** For one node (the uplink, or a direct node),
+  `outbound_for_node` gives the waiting messages as one packet and the
+  waiting files. The mailer and the listener pass them to the BinkP
+  session, then settle with the names the remote confirmed (`M_GOT`): the
+  messages are marked sent and the files' rows removed. A file is read in
+  chunks as it is sent, so nothing waits in memory before a session.
+
+**Flavours** (issue #1471) apply to messages and files alike:
+
+- **Normal**, the default: direct when the nodelist lists the node, else via
+  the uplink, as "Routing" below says.
+- **Crash**: direct to the destination, at once, never via the uplink. It
+  needs a BinkP address for the node in the nodelist, unless the node is
+  the uplink. After 5 failed calls the netmail is dropped, and its sender
+  is told why in a letter from the BBS.
+- **Hold**: nothing calls out. It goes in the next session with its node
+  that a password proves: the uplink's, or a point's or downlink's (below).
+  A session with any other node proves nothing
+  about who is at the other end -- anyone can present an address -- so it
+  carries no held mail, unless the network sets **Give held mail to callers
+  without a password** (off by default). Then a node that calls in, or that
+  this node calls for other mail, is handed its own held items, and a
+  caller that only claims the address is handed nothing else. Held mail
+  still waiting after 30 days is dropped, and its sender told.
+
+**Points and downlinks** (issues #1478 and #1479; §16, "Issue #1154",
+Decisions 15 and 17). A network's SysOp can serve systems under this node,
+each a **link** on the network's **Links** screen (**Settings ▸ Echomail
+& netmail (FTN) ▸ [L]inks**, a picker with [C]reate, [D]elete and a draft
+editor per link):
+
+- **A point** has this node's address with a point number, `86:549/40.3`.
+  It calls in for its mail and is never called. A node that is itself a
+  point has no links.
+- **A downlink** is a node this node feeds, `86:549/41`. It calls in too
+  (*hold*), or, given the host it answers BinkP on, this node calls it
+  when mail waits (*poll*), at most once per 5 minutes and after a failed
+  call again after 1, 2, 4 ... minutes. A downlink's own points are
+  reached through it. Its mail never goes via the uplink, which would
+  only route it back.
+
+Each link has a session password, required, and optional packet,
+AreaFix, FileFix and TIC passwords (the last three serve the AreaFix
+server and TIC forwarding, below; FileFix falls back to the AreaFix
+password), a bundle preference (bare packets or ZIP), the echoes and file
+echoes it carries, each read-write or read-only, and a status: *active*;
+*paused*, set by the link's own `%PAUSE`, which stops its echomail and
+file echoes but not its netmail; or *disabled* by the SysOp. The Links screen shows each
+link's last call and what waits for it, and the FTN status screen counts
+them per network. Nothing is a link until the SysOp adds it: on a network
+that forbids feeding other systems, nothing changes. nixNet allows a node
+to feed approved points only (policy III.8), so ReLink can serve points
+there and stays a leaf.
+
+- **Sessions.** A caller presenting a link's address must prove that
+  link's session password, on either answer port; a wrong one or none
+  ends the call. Only then is the link's mail read and handed over -- of
+  every flavour, since the link's password proved it -- in a packet to
+  its address under its packet password, and what it sends is tossed as
+  the link's, its packets checked against that packet password. A
+  disabled link must still prove its password, so nobody else can take
+  its address, but it is given nothing and what it sends is held. **Give
+  held mail to callers without a password** never applies to a link.
+  Each call, in or out, is recorded on the link. A link's file request
+  ("File requests") is answered in that session as a secure link's, and a
+  disabled link's is not; a request made here to a point or downlink
+  waits in its outbound for its next proven session.
+- **Its outbound.** Anything queued for a linked address -- a caller's
+  netmail, a bounce, transit netmail, files -- waits for that link
+  alone, whoever queued it: the queue looks the address up as it queues.
+  At most 2,000 messages and 50 files wait for one link, and more is
+  refused. What a link has not collected after 30 days is dropped and its
+  sender told, as held mail is. Deleting a link drops what waits for it
+  the same way. Netmail to a point this node does not serve is refused.
+- **A point's echomail** is tossed here, through the board's moderation as
+  any echomail is, and then sent on as this node's own (the fan-out below):
+  whatever SEEN-BY and PATH the point's software wrote are dropped, since a
+  point is never in either (FTS-0004, FSC-0074), and this node's are
+  written. Its MSGID, Origin line and kludges go on as written. Echomail or
+  netmail a point sends must say it was written at the point's own address
+  (its Origin line, else its MSGID; its INTL and FMPT, else its packet),
+  or it is held: a point sends its own mail.
+- **Transit netmail**, for another node, is routed with a `^AVia` line
+  naming this node (FTS-4009): to the point or downlink it is for, else,
+  when a point or downlink sent it, to the uplink. INTL, and FMPT and
+  TOPT where points need them, are added when the sender left them out,
+  since the next system reads zones and points from the kludges, not
+  from the packet this node writes. The message is otherwise forwarded
+  byte for byte, marked in transit. Netmail for another node that came
+  from anyone else, the uplink included, is not this node's to route: it
+  is counted and dropped, as before. A netmail whose Via lines already
+  name this node (a loop), that passed 30 systems, that is addressed back
+  to the link that sent it, or that is for a point this node does not
+  serve, is held for the SysOp; a repeat is dropped by its MSGID.
+- **Transit attaches.** Files attached to a transit netmail follow it on
+  its route: each name its subject gives waits, as an inbound attach's
+  does ("Inbound attaches" under "Netmail in Mail"), and the file that
+  arrives under it from the system whose session brought the netmail, in
+  that session or another, is copied to the node's
+  spool folder and queued after the netmail -- for the link it is for, or
+  via the uplink -- under the netmail's own reference, so dropping the
+  netmail drops its files. It is deleted once the next system confirms it
+  and never enters a file area. A file over BinkP's 64 MiB, a name that is
+  not safe, or a file the full queue can't take is held for the SysOp with
+  the reason.
+
+**Echomail fan-out** (issue #1479; FTS-0004, FSC-0074). A hub sends each
+echomail on to the other systems carrying its echo:
+
+- **Who gets it.** Every *active* point and downlink carrying the echo, and
+  the uplink when the message did not come from it. Never the system it
+  came from, and never a downlink whose net/node its SEEN-BY names already.
+  A point is never in a SEEN-BY, so only the sender rule keeps a point from
+  its own message. Paused and disabled links get nothing.
+- **Loops.** A message whose PATH names this node passed here before and
+  goes nowhere.
+- **SEEN-BY and PATH.** Every copy carries the same SEEN-BY: what it came
+  with, this node, and the net/node of the uplink and each downlink it goes
+  to -- never a point's, which its boss stands for. PATH gets this node at
+  the end, unless already last. Only the trailing SEEN-BY and PATH lines
+  and the packed header's net/node fields change: the message is never
+  decoded and re-encoded.
+- **When.** Echomail from the uplink goes on at once, once it is stored,
+  whatever the board's moderation decides about showing it here: the
+  network has it already. Echomail from a point or downlink goes on once
+  its post is visible -- on a moderated board when it is approved, kept
+  until then (`ftn_point_waiting`, at most 1,000 per network, forgotten
+  after 30 days) -- since this node puts it into the network. A duplicate
+  never gets this far: the dupe check comes first. A message held for any
+  reason (an unknown echo, a closed board) goes on once the SysOp releases
+  or re-tosses it, as from the address it was held under.
+- **Who may post.** A point or downlink posts only in an echo it carries
+  read-write. A message for an echo it carries read-only, or doesn't
+  carry, is held with the reason; one the SysOp releases or re-tosses is
+  vouched for and goes on.
+- **Local posts.** A post written here on a board carrying an echo goes to
+  the uplink and to each point and downlink carrying the echo, one message
+  with one MSGID and one SEEN-BY (this node, the uplink, every downlink it
+  goes to), each copy addressed to its system.
+- **No pass-through.** An echo goes to links only when a board here carries
+  it. An echo no board carries is an unknown echo, as before, and a link's
+  request never makes this node ask the uplink for an area.
+- **Bounds.** A copy for a link at its queue bound (2,000 messages) is not
+  queued, with a node-log line; the other copies go.
+
+**The AreaFix and FileFix server** (issue #1479). This node's robots answer
+its points and downlinks the way the uplink's answer this node ("Robots"
+under "Netmail in Mail"):
+
+- **Who is answered.** Netmail to the network's AreaFix or FileFix name, at
+  this node's address, from a point or downlink in a session its own
+  session password proved, written at that link's address. Anyone else's
+  -- the uplink's, a caller's that only presents an address, a downlink's
+  point's -- reaches the SysOp in Mail with a line saying it was not acted
+  on. Nothing a robot request asks is ever done for an unproven caller.
+- **Password.** The first word of the subject: the link's AreaFix password,
+  or for FileFix its FileFix password, else the AreaFix one, compared
+  without case. With none set, or a wrong one, the reply says so and
+  nothing is done.
+- **What a link may link** (§16 "Issue #1154", Decision 17, names the
+  server but not who may link what; this is the rule). The SysOp offers areas to the network's
+  links, one by one, on the Links screen's **[R]obot areas**: any echo a
+  board carries or file echo a file area carries on the network. Nothing
+  is offered by default or on upgrade. A link's `+TAG` links an offered
+  area, read-write; `-TAG` unlinks any area it carries. The SysOp gives
+  any link any carried area, offered or not, and sets it read-only, on
+  the link's **[A]reas**; an area the SysOp made read-only stays so when
+  the link asks for it again, and stopping an offer leaves the links that
+  carry it alone. Rejected: an "open to links" flag on each board and file
+  area, which would put a hub setting on screens that know nothing of
+  links; offering by Community, which networks don't map to; and offering
+  everything a board carries, which on a network like nixNet would hand a
+  point its admin echoes.
+- **Commands**, at most 50 per request, one per line, up to a tear line
+  or an Origin line:
+  - `+TAG` or a bare `TAG`, and `-TAG`; `*` and `?` match several tags
+    (offered ones for `+`, the link's own for `-`);
+  - `%LIST` and `%AVAIL`, the areas offered to the link, marked when it
+    carries them (`%AVAIL` is the same list: this node never asks its
+    uplink for an area on a link's behalf); `%QUERY` or `%LINKED`, what it
+    carries; `%UNLINKED`, what it could link but doesn't; `%HELP`;
+  - `%RESCAN [TAG] [n]` (AreaFix only), with `n` written bare or as `R=n`:
+    the newest `n` posts (50 by default, at most 200 per echo and 500 per
+    request) of the named echo, or of each echo the same request linked,
+    sent again to the link. Each is rebuilt from the post, with its MSGID
+    and REPLY, a `^ARESCANNED` line naming this node, SEEN-BY this node
+    and the link, and PATH this node; a carried post's Origin line names
+    its author's address with the text `rescanned at <this node>`. A post
+    without a MSGID is left out: a receiver's dupe check would have
+    nothing to go by;
+  - `%PAUSE` and `%RESUME` set the link's status (*paused* or *active*); a
+    link the SysOp disabled can't change it;
+  - `%PWD new` sets that robot's password. When AreaFix's changes and
+    FileFix had none of its own, FileFix keeps the old one, as this node's
+    own client does;
+  - anything else is answered as unknown.
+- **The reply** is netmail from the robot's name to the request's From name
+  at the link's address, queued for the link with `^AREPLY` to the
+  request, in parts of at most 8,000 characters (at most 10). A request is
+  answered once: its MSGID passes the netmail dupe check first. A reply
+  the full queue can't take holds the request, and nothing it asked
+  stays done.
+
+**TIC forwarding** (issue #1479; FTS-5006). A file that passed the TIC
+checks below and is stored in its file area goes on to the other systems
+carrying its file echo:
+
+- **Who gets it.** Every active point and downlink carrying the file echo,
+  and the uplink when the file came from a link. Never the system it came
+  from, never one its TIC's `Seenby` names, and never a link with no TIC
+  password set (with a node-log line: the other side would hold a TIC
+  without one).
+- **Loops.** A TIC whose `Path` names this node passed here before: the file
+  goes nowhere.
+- **The TIC** is new per system: the original's Area, Origin, Desc and
+  Ldesc, Replaces, Size and Crc; File the stored file's 8.3 name, with
+  `Lfile` the real one; From this node and To the system; the `Path` lines
+  it came with, then this node's; `Seenby` what it came with plus this node
+  and every system it goes to; Pw the TIC password agreed with that system
+  (the link's, or the network's for the uplink).
+- **The file** goes as its file area entry, kept once sent, paired with its
+  TIC in the outbound queue as a hatch's is: when one of the two can't be
+  sent, the other is dropped with it. The TIC is written to the spool
+  folder and deleted once sent. A system whose queue can't take both is
+  skipped, with a node-log line.
+- **When.** At once when the file is visible; in a moderated area once it
+  is approved (`ftn_tic_waiting` keeps the TIC until then, at most 1,000
+  per network, forgotten after 30 days). A file in a nodelist echo no file
+  area carries is not stored, so it is not forwarded: a hub that feeds its
+  links the nodelist maps the nodelist echo to a file area.
+- **Hatching** sends the file to the links carrying the echo too, each with
+  a TIC under its own TIC password, and every copy's Seenby names them.
+
+**Publishing** (issue #1480; §16, "Issue #1154", Decision 18). A network's
+SysOp can publish a **pointlist** of this node's points and a **nodelist
+segment** for the net it coordinates, from the network's **Publishing**
+screen (**Settings ▸ Echomail & netmail (FTN) ▸ [P]ublishing**). Both are
+off by default; a node that is itself a point publishes nothing.
+
+- **The pointlist** is FTS-5002's Boss format: `Boss,zone:net/node` for
+  this node, then a line per point with an empty first field,
+  `,point,name,location,sysop,phone,speed,flags`. The points are the
+  network's point links. Each one's line is kept beside the link
+  (`ftn_publish_points`, so the link record is unchanged): whether it is
+  listed, and its fields, where an empty system name or sysop takes the
+  link's name and an empty location is `Unknown`. A disabled link is
+  left out. No point listed, no pointlist.
+- **The segment** is FTS-5000's format for a net (§7): a `Host` line for
+  this node's net, whose fields the SysOp sets, then the node lines the
+  SysOp keeps (`ftn_segment_nodes`), plain or `Pvt`, `Hold` or `Down`, by
+  node number. `Hub` branches are not offered. A new node line starts from
+  the first downlink in the net not listed yet, its name and `IBN`/`INA`
+  flags filled in.
+- **The format.** Both start with FTS-5000's first line, `;A <network>
+  pointlist for <address> -- <weekday, date> -- Day number ddd : ccccc`,
+  whose CRC-16 is computed by the same code that checks a received list
+  (above), so a published segment imports through the nodelist importer
+  with its check required. Lines end CR LF and the file ends with Ctrl-Z.
+  Fields are 7-bit printable ASCII with underscores for spaces; a comma, a
+  sysop over 36 characters, a phone that is not `-Unpublished-` or dashed
+  digits, and a line over 157 characters are refused when the line is
+  saved.
+- **An edition** is written to `<NAME>.ddd` (`ddd` the day of the year in
+  the node's time zone; the names are `POINTS` and `NET<net>` unless the
+  SysOp sets others, up to 8 characters) in the SysOp's folder, else
+  `<files>/ftn-publish/<domain>`, and with **ZIP** on also to
+  `<NAME>.Zdd` (FTS-5000 §4) holding it. Earlier editions stay. The day,
+  CRC-16 and file of each list's last edition, and the last failure, are
+  shown on the screen.
+- **Hatching.** With a file echo set for a list, the edition (the ZIP when
+  there is one) is hatched there as a file of this node's is ("Hatching",
+  below), under the same guards, written to the spool folder and deleted
+  once sent; its TIC carries `Replaces` with the previous edition's file.
+  The echo needs no file area. A refused hatch leaves the written file and
+  says why; one list that can't be built doesn't stop the other. Every
+  active point and downlink carrying the echo with a TIC password set gets
+  the edition too (issue #1512), as it gets a hatched file ("TIC
+  forwarding", under "Points and downlinks"): its own spool copy of the
+  file and a TIC under its own password, queued as a pair for it alone and
+  deleted once it confirmed them, and every TIC's Seenby names the uplink
+  and all those links. A link whose queue can't take both is skipped with
+  a node-log line.
+- **When.** **[P]ublish now** publishes every list that is on, with one
+  yes/no when something is hatched. A schedule (off, daily, or weekly on a
+  weekday, Friday by default) publishes on the first check of the mailer
+  that day, for an enabled network, once: the day is marked before the
+  edition is made, so a failing one is not retried every minute.
+
+**What a session received** is sorted once the session ends (issue #1458):
+
+0. A `.REQ` file is a file request (below): answered during the session or
+   refused, and never held or tossed.
+1. `.TIC` files first (file echoes, below).
+2. A file a TIC names, in this session or waiting from an earlier one, is a
+   file-echo file. It is never opened as a mail bundle.
+3. Bare packets are tossed.
+4. Archives are opened as bundles (ZIP, and LHA, ARC, 7-Zip, RAR and ARJ
+   through the external tools, above). An archive with no `.pkt` member is
+   held whole, as a file that may still be waiting for its TIC. So is one no
+   installed tool opens. A bundle's non-packet members are held one by one.
+5. Anything else is held, waiting for a TIC -- unless it answers a file
+   request made here (below), when it is held as requested and never
+   expires.
+
+Nothing a session received is dropped without being held or counted. A file
+from an unsecure session is held as it came, unopened, before any of this.
+
+- **Kept before it is confirmed.** `M_GOT` makes the remote delete its copy,
+  so each file is first written to the inbound spool (`.ftn-inbound` in the
+  node's file storage, `netbbs.inbound_spool`), with what the tosser needs
+  to know about its session. It leaves the spool once it is tossed or held.
+  A file that can't be written there is not confirmed, and the session ends.
+  A `.REQ` is not kept: it is answered in its session or refused.
+- **After a stop or crash** the mailer tosses what the spool still holds
+  when it starts. What was already stored is dropped as a duplicate.
+- **One bad item costs only itself.** An error nobody foresaw holds that
+  file, or that one message, with its reason; the others are tossed.
+- **A held item leaves the store only after it is tossed**, so releasing or
+  re-tossing never destroys it.
 
 **Echomail on boards.** A board is either local, Linked or FTN; it cannot be
 two of these. One echo area maps to one board, and the SysOp sets the mapping
@@ -2207,11 +2715,41 @@ per board. Nothing is mapped by default.
     kept as the post's date.
   - **Duplicates.** A message whose MSGID (or, without one, content hash) was
     seen on that area before is dropped.
-- *Outbound.* A local post on an FTN board is exported to the uplink:
+  - **Unknown echoes.** A message for an area no board carries is held as an
+    *unknown echo* (a "bad echo" in tosser terms), under its network and tag.
+    The **Unknown echoes** screen, reached from
+    the FTN status screen with **[U]nknown echoes**, shows one row per tag with its message count and
+    when it was first and last seen. Its actions:
+    - **[C]reate** opens the new-board editor with the tag filled in. Saving
+      maps the board and re-tosses the tag's messages.
+    - **[M]ap** picks an existing local board that carries no echo, maps it,
+      and re-tosses.
+    - **[D]elete** drops the tag's messages.
+
+    A re-toss goes through the ordinary tosser, with the board's moderation,
+    duplicate checks and threading. Unknown-echo messages are kept apart from the
+    held store: at most 1,000 per tag and 10,000 or 64 MiB overall. The
+    oldest are dropped first, and the drops are counted on the status screen.
+    A board is never created without the SysOp (§16, "Issue #1154", Decision
+    9).
+- *Outbound.* A local post on an FTN board is exported to the uplink, and
+  to the points and downlinks carrying its echo (under "Points and
+  downlinks"):
   - the `AREA:` line, `^AMSGID` (a persisted serial, unique across restores),
     `^AREPLY`, `^APID`, `^ATZUTC` and `^ACHRS`;
   - a tear line and an Origin line;
   - SEEN-BY and `^APATH` as FTS-0004 sets them.
+
+  **Origin line.** It is ` * Origin: <text> (<address>)`, within FTS-0004's
+  79 characters. The text is the board's own Origin when it has one (issue
+  #1474, §16 "Issue #1154", Decision 10), else the network's, else the
+  BBS's name. The SysOp sets a board's with **[O]rigin (FTN)** on the
+  board's screen, offered while the board carries an echo; an empty line
+  goes back to the network's. A board's Origin is bounded by this node's
+  address on its network, so that the whole line fits, and a longer one is
+  refused rather than cut. The network's text is cut to fit as before.
+  Making the board local again, or moving it to another network's echo,
+  clears its Origin.
 
   A copy of a cross-post (issue #1298) is its own message with its own
   `^AMSGID`, and its first body line is `* Crossposted in <ECHO>, <ECHO>`,
@@ -2224,8 +2762,11 @@ per board. Nothing is mapped by default.
   (§5.5, its own or its Community's) is `verified_and_displayed` sends the
   author's verified real name instead. That board alone does; the same
   author's posts on any other echo, on Link and in chat keep the username.
-  A reply there is addressed to the parent author's verified real name when
-  the parent is a local post, so its To matches the From the network saw.
+  The name is the one frozen on the post when it was written (§5.5, issue
+  #1453), which is also what the board shows, so a post a moderator approves
+  later goes out under the name it was written under. A reply there is
+  addressed to the parent's frozen name when the parent is a local post, so
+  its To matches the From the network saw.
   A post that could not go out under a verified real name is refused before
   it is written: the author has none, or it is longer than the From field's
   35 bytes in the character set the message is written in. The board page
@@ -2233,13 +2774,14 @@ per board. Nothing is mapped by default.
   every way of writing a post meets the same check -- a reply, a cross-post
   copy, a bot's post, and a door's, whose label is nobody's name. It applies
   to a local SysOp too, whom the name gate itself lets through. A post that
-  reaches the exporter without a usable name anyway (its author's
-  verification was revoked or replaced while a moderator held it, or it was
-  carried from elsewhere) stays local with a node-log warning, as for a full
-  queue. It is never sent under the username or with the name cut short.
+  reaches the exporter without a usable name anyway (written before the board
+  displayed names, or carried from elsewhere) stays local with a node-log
+  warning, as for a full queue. It is never sent under the username or with the name cut short.
 
-  A post that arrived from FTN is never exported again. SEEN-BY and PATH on
-  tossed messages are kept intact, so loop detection works.
+  A post that arrived from FTN is never exported again: what a hub sends
+  on to its points and downlinks is the received message itself (the
+  fan-out, under "Points and downlinks"). SEEN-BY and PATH on tossed
+  messages are kept intact, so loop detection works.
 - *Edits and deletions* have no FTN equivalent. A local edit is not
   re-exported, and removing an FTN-sourced post removes only the local copy.
 
@@ -2257,20 +2799,403 @@ per board. Nothing is mapped by default.
   the network's nodelist (FTS-5000) and calls the destination over BinkP when
   its entry lists a BinkP host (`IBN`/`INA` flags). Otherwise the netmail
   goes to the uplink for routing, and so does one whose direct call fails
-  after its retries.
+  after its retries. How the nodelist arrives is under "Nodelist" below.
+  That is the **Normal** flavour; **[F]lavour** on the review screen also
+  offers **Crash** and **Hold** (above), to anyone who may send netmail.
+- **File attach** (issue #1470). A netmail the SysOp sends carries the files
+  it points at (§6.4's file refs, attached the usual way). It goes out with
+  FTS-0001's FileAttach attribute and the files' names as its subject on
+  the network, and each file is queued on the netmail's route and flavour.
+  The Sent copy keeps the subject that was typed and points at the files.
+  A file may be at most the node's upload limit and BinkP's 64 MiB, the
+  limit a file echo's file meets (§16 "Issue #1154", Decision 4); two files
+  under one name, or names longer together than the 71-byte subject, are
+  refused. Anyone else's netmail names its files in text, as a letter to
+  another BBS does.
 - **Kludges.** INTL, FMPT and TOPT (FTS-4001) are written whenever zones or
   points need them.
-- **Inbound delivery.** Netmail is delivered by matching the To name,
+- **Inbound delivery.** Netmail to `SysOp` or `Sysop`, in any case, always
+  reaches the SysOp, even when an account has that name (issue #1472).
+  Other netmail is delivered by matching the To name,
   case-insensitively, against a username, or a name an account was renamed
   away from: addressing uses the canonical identity (§6.3), never a chat
   alias. Failing that, it goes to the one account whose verified real name
   it is, compared exactly but for case and surrounding spaces -- the name a
   real-name echo sent (issue #1443). An unverified display name never
-  matches. A netmail matching no account, a verified real name two accounts
-  share, or an account that takes no mail goes to the SysOp, marked as
-  addressed to someone else. It is not bounced.
-- **Robots.** AreaFix is netmail too. The console's Areas screen sends `+TAG`,
-  `-TAG` and `%LIST` to the uplink's AreaFix and shows the replies.
+  matches.
+- **Bounces** (issue #1472; §16 "Issue #1154", Decision 26, which amends
+  #166's Decision 7 and #1443's Decision 2). A netmail matching no account,
+  a verified real name two accounts share, or an account that takes no mail
+  goes back to its sender, on a network whose **Bounce unknown** is on, as
+  it is by default. The reply is a netmail from `Mailer-Daemon` at this
+  node's address to the sender's name and address, with `^AREPLY` to the
+  original, the reason, and the original's first 10 lines quoted. With
+  bouncing off, such netmail goes to the SysOp, marked as addressed to
+  someone else. A loop guard keeps a bounce from starting a loop. Nothing is
+  bounced
+  - from a robot's name (AreaFix, FileFix, the network's own robot names,
+    `Mailer-Daemon`, `Postmaster` and the like), so nothing is bounced to
+    one;
+  - that is a bounce itself, by its subject (`Undeliverable:` and the
+    like);
+  - from this node's own address;
+  - to an address that got 5 bounces from this node in the last day.
+
+  Such a netmail goes to the SysOp instead, with a line saying why it was
+  not returned, and so does one whose bounce the full outbound queue can't
+  take. A bounce is queued as an ordinary netmail, under the same bound.
+- **Inbound attaches** (issue #1470). A netmail with FileAttach names its
+  files in its subject; a folder part the sender's system wrote is cut off,
+  and a name is checked by the rules a TIC's `File` meets. When the netmail
+  is delivered, each name waits for its file, and the file that arrives
+  under that name in a secure session, in that session or another, is
+  stored in the network's attach area through the area's own moderation,
+  showing the sender as its uploader. The letter points at it with a file
+  ref (§6.4), as at any file here, and opens with a line naming the files.
+  - The file is held for the SysOp instead, with the reason, when the
+    network has no attach area (or it is removed, hidden or Linked), a file
+    of that name is already in the area, or it is over the limit above.
+    Deleting the attach area clears the setting, so the next area created
+    never takes its place (issue #1626). A letter deleted while it waits
+    gives up its files: they are stored in the area, on no letter.
+  - A file that comes first waits in the held store as one waiting for its
+    TIC does, and is claimed when its netmail is delivered. A name still
+    waiting after 7 days is forgotten.
+  - A file from an unsecure session is held unopened, as everything from
+    one is, and is never claimed by a netmail later released from the held
+    store: the SysOp [S]aves it by hand.
+  - A bounced netmail's files are not kept.
+- **Robots.** AreaFix and FileFix requests are netmail too. **[A]reaFix** and
+  **[F]ileFix** on the FTN status screen (**Node ▸ Echomail & netmail (FTN)**)
+  ask for a request and send it to the uplink's robot of that name, under the
+  robot's password. The robot's reply arrives as netmail in the SysOp's Mail,
+  not on the console. The same rules apply to both robots' requests:
+  - `+TAG` (or a bare `TAG`) links an area, and `-TAG` unlinks one.
+  - The known `%` commands are checked: `%LIST`, `%QUERY`, `%LINKED`,
+    `%UNLINKED`, `%AVAIL`, `%HELP`, `%RESCAN`, `%PAUSE` and `%RESUME`. All
+    but `%RESCAN` take nothing after them, so a word that follows one is the
+    next command. `%RESCAN` may name a tag, followed by the robot's own
+    arguments.
+  - Any other command starting with `%` is sent verbatim, as one line. It is
+    never turned into a `+%...` link request (issue #1459), and `+%...` or
+    `-%...` typed as such is refused.
+  - The request is typed on one line. `%RESCAN` and a verbatim command take
+    the words after them as their arguments, up to the next word starting
+    with `%` or the end of the line.
+  - `%PWD`, `%PASSWORD`, `%PKTPWD` and `%TICPWD` are refused. `%TICPWD`
+    is FileFix's counterpart of `%PKTPWD` and is refused for the same
+    reason: each changes a password this node stores. The reason names
+    **Change robot password**, a Networks action: the new password is typed
+    masked, twice, then sent to the chosen robot as `%PWD`, under its current
+    password, and stored for that robot in the same step. If the robot
+    refuses, its reply in Mail says so, and the SysOp sets the old password
+    back in the network editor.
+    - Only the robot that was sent `%PWD` changes. A FileFix with no password
+      of its own keeps the old AreaFix password as its own when AreaFix's
+      changes, since the hub heard only about AreaFix's, and the outcome
+      says so.
+    - Session, packet and TIC passwords are agreed with the hub's
+      coordinator and stay editor fields.
+  - A robot's name is 1-35 printable ASCII characters, the To field's 35
+    bytes.
+  - A request holds at most 50 commands.
+
+**File echoes (TIC, FTS-5006).** A file area can carry one file echo tag of
+one network. Its SysOp sets this on the area's screen, the way a board's echo
+is set. An area is local, Linked or FTN, never two (§16, "Issue #166",
+Decision 3, extended in "Issue #1154"), so an FTN file never gets a Link
+`file_descriptor`. Nothing is mapped by default. A file arrives as a pair: the
+file itself and a `.TIC` that names it. The pair is checked in this order, and
+the first check that fails holds both halves with its reason. There are two
+exceptions: at check 7 only one half exists, and it waits as "Pairing" below
+says; at check 10 a duplicate is dropped and counted, not held.
+
+1. The session is secure. Otherwise both halves are held unopened, as above.
+2. The TIC parses: `Area`, `File` and `Crc` are present, and the TIC is at
+   most 64 KiB.
+3. `From` is the network's uplink -- or, in a session a point's or
+   downlink's password proved (issue #1479), that link. A TIC that waited
+   in the held store is judged by the session that brought it.
+4. `Pw` matches the network's TIC password (a link's: its own TIC
+   password), compared case-insensitively. With no TIC password set, every
+   TIC is held. A link's TIC must also be for a file echo the link carries
+   read-write.
+5. `Area` is mapped to a file area of this network, or is the network's
+   nodelist echo (under "Nodelist" below). Any other tag is an unknown echo:
+   unknown file echoes get their own rows on the Unknown echoes screen, where
+   **[C]reate** opens the new-file-area editor and **[M]ap** picks a local
+   file area. Either one then runs the tag's held pairs through these checks
+   again, from check 6, the way echomail is re-tossed. A pair that passes
+   arrives by TIC, so later `Replaces` values can match it.
+6. `File` is a path-safe name, under the rules for a SysOp upload's name
+   (§6.2): no folder part, no leading dot, no control characters or colon,
+   and at most 255 bytes. A long name in `Lfile` or `Fullname` is used
+   instead when it passes the same rules.
+7. The file has arrived (pairing, below).
+8. The file's length equals `Size` when `Size` is given, and is within both
+   the node's `max_upload_bytes` and BinkP's 64 MiB per file. A larger file is
+   held.
+9. Its CRC32 equals `Crc`.
+10. It is not a duplicate. A file with the same name and CRC32 already
+    received by TIC in that area is dropped and counted.
+11. No other file of that name is in the area, unless `Replaces` covers it.
+
+A pair that passes goes into the area through the area's own moderation
+(§16, "Issue #1154", Decision 1). In a moderated area it waits for approval,
+as an upload does. Its description comes from the `LDesc` lines, else `Desc`,
+else the archive's `FILE_ID.DIZ` (§6.2), and is normalised as every
+description is. The file is recorded as arrived by TIC, with its network,
+tag, origin address and CRC-32. It has no local uploader, and the listing
+shows the network and the TIC's `Origin` address in place of a username, as
+`nixNet (86:549/1)`.
+
+- **Pairing.** A half whose partner hasn't arrived waits in the held store,
+  with the reason "waiting for its .TIC" or "waiting for `<file>`". It is
+  paired as soon as the partner comes, in any later session with the same
+  network. A TIC alone that failed one of checks 3-6 waits the same way,
+  with that reason, and the pair is checked again from the start when its
+  file comes. A half still unpaired after 7 days is deleted, with a node-log
+  line. A TIC that doesn't parse names no file: it is held, but neither
+  pairs nor expires.
+- **Replaces.** Once the new file is visible (when stored in an unmoderated
+  area, or on approval in a moderated one), each `Replaces` value removes the
+  files that match it. Only files in the same area that arrived by TIC can
+  match, never an upload by a caller or the SysOp, and never a file in another
+  area. A value is a plain file name, compared case-insensitively, and `*` and
+  `?` match within the name. A value containing `/`, `\`, `:` or `..` is
+  ignored, with a node-log line. The new file never replaces itself.
+
+**Hatching** (issue #1476; §16, "Issue #1154", Decision 14). A SysOp sends
+one of this node's own files into a file echo with **[H]atch** on the
+listing of a file area that carries one, acting on the file under the
+cursor and confirmed with one yes/no, since it goes to the network.
+
+- **The TIC** (FTS-5006) is written with CR LF lines, in CP437 when every
+  character fits and UTF-8 otherwise. It has `Area` (the area's tag),
+  `Origin` and `From` (this node), `To` (the uplink), `File`, `Lfile` when
+  the name is not 8.3, `Size`, `Date` (when the file was stored, in Unix
+  time), `Desc` (the description's first line, else the name) and an
+  `Ldesc` line per description line, `Created`, `Crc` (CRC-32 of the stored
+  bytes), one `Path` line (this node, now), `Seenby` for this node, the
+  uplink and the links that get it too (TIC forwarding, above), and `Pw`,
+  the network's TIC password. Control characters in a
+  description become spaces, so no value can start a line of its own.
+- **Names.** A name that is already 8.3 of BinkP's safe characters is sent as
+  it is. Any other is sent under up to six letters and digits of its stem,
+  two hex digits of the long name's CRC-32, and up to three of its last
+  extension, upper case (`NETBBS4F.ZIP`), with `Lfile` carrying the real
+  name. The TIC gets a fresh random 8.3 name.
+- **Queued** to the uplink through the outbound files queue, normal
+  flavour: the file area entry (always kept), then the TIC, written to the
+  node's spool folder and deleted once sent. The two travel together: when
+  one of them can't be sent at its session (the file was deleted or
+  unapproved), the other is dropped with it and the spooled TIC removed.
+- **Once.** Each hatch is recorded (`ftn_hatches`: the file, network, tag,
+  names, CRC-32, size, who, when) and audit-logged on the area. A file
+  already hatched into a network is hatched again only when the SysOp
+  confirms that on purpose; that TIC carries `Replaces` with the earlier
+  copy's names. A name containing `*` or `?` is left out, since receivers
+  read `Replaces` as a pattern; the 8.3 name never contains either.
+- **Refused**, with the reason and nothing queued: a file not approved; a
+  file that came over FTN (by TIC, as a netmail's file, or saved from the
+  held store, which records its sender for this), so nothing echoes back;
+  an area with no file echo; a network with no TIC password; a file over
+  BinkP's 64 MiB; a name a receiver would take for a control file (`.TIC`,
+  `.PKT`, `.REQ`); a network with fewer than two free places in its files
+  queue.
+- **Auto-hatch** is a file area setting, off by default and on upgrade,
+  toggled with **[A]uto-hatch** on the area's screen. With it on, a
+  caller's upload is hatched once when it becomes approved: when it is
+  stored in an unmoderated area, or when it is approved in a moderated one.
+  An automatic hatch that is refused is a node-log line; the upload and the
+  approval stand.
+
+**File requests** (issue #1475, §16 "Issue #1154", Decision 13). A
+request is a WaZOO `.REQ` file (FTS-0006): a line per file, a name or a
+pattern with `*` and `?`, optionally followed by ` !password` and by an
+update word (`+time` newer than, `-time` at most as new as, in Unix
+seconds). It travels as an ordinary file, named as FTS-5005 names a request
+to its node: net and node in hex, `000C0002.REQ` for 1/2.
+
+- **Making one.** **[R]equest files** on the FTN status screen is a draft:
+  the node to ask, the uplink by default, and the names, which may include
+  the magic names below and `!password` after a name. [S]end writes the
+  `.REQ` into the node's spool folder and queues it on the outbound files
+  queue, crash: it goes at once, never via the uplink to someone else, and
+  the file is deleted once the remote confirms it. Only the uplink, or a
+  node the nodelist lists as answering BinkP, can be asked; a second
+  request to a node whose first still waits goes under a random hex name.
+  A request dropped by the queue (its crash calls kept failing) says so on
+  its record.
+- **What comes back** is received like any other file. A file that is not
+  mail and that no TIC or netmail claims answers the request when the
+  session carried a request of ours to that node, or when its name matches
+  an open request to it within 14 days (a magic name matches the names its
+  answer usually has: `FILES*`, `ALLFILES*`, the nodelist's name). It is
+  held, as requested, without the 7-day expiry of a file waiting for its
+  TIC, and the SysOp [S]aves it to a file area. It still waits for a TIC
+  all the same: a file echo's file that happens to match (the nodelist
+  echo's list, after a request for `NODELIST`) pairs with its TIC when that
+  comes, as any file does. Held rather than stored
+  at once: the remote chose its name and content, and a file area entry
+  needs an uploader and a description that a SysOp vouches for -- the same
+  reason a file from an unproven session is held. From a session without
+  a password it is held unopened, as everything from one is, with the
+  request named in the reason.
+- **Answering** is off by default, per network: with no settings row, or
+  with **Answer requests** off, a `.REQ` is refused. When on, a `.REQ`
+  received in a binkp/1.1 multi-batch session is answered in the session's
+  next batch, through the batch hook. **A binkp/1.0 session is not
+  answered**, and its request is not queued for a later session: it is
+  refused with a node-log line. Queuing would keep a stranger's request
+  as state until a call that may never come, and an answer in a later
+  session goes to whoever then presents the address, which proves nothing
+  without a password.
+- **Who may ask:** secure links only (a session password proved the
+  caller: the uplink, until stage D), the default, or anyone.
+- **What is served:** the files of the file areas the SysOp offers, with
+  **[O]ffer to file requests** on the area's screen, a toggle stored by the
+  area's content-addressed id. An area is served only while any caller
+  could read it -- no read level, age gate, verified-name requirement or
+  hidden Community -- and is checked again at each request, so an area that
+  gains a read level stops being served. A Linked area can't be offered:
+  Link content never enters FTN. An area carrying one network's file echo
+  is served only on that network. Only approved, unexpired files are
+  served, under BinkP's safe form of their name. The magic names:
+  - `FILES`: a listing of every file a request could get, area by area,
+    generated as `FILES.TXT` (CP437, at most 4 MiB);
+  - `ABOUT`: a file on the host the SysOp names, not served when none is
+    named;
+  - `NODELIST`: a file the SysOp names, else the network's nodelist as this
+    node kept it, named `<list name>.<day>`; **Serve NODELIST** off refuses
+    it.
+- **Safety.** A line with a folder part, a drive colon, `..`, a leading dot
+  or anything outside printable ASCII is refused, and so is a pattern of
+  wildcards and dots alone: the listing is `FILES`. A pattern matches only
+  the files above, with the linear matcher `Replaces` uses, so nothing
+  restricted is enumerated. Offered files are public, so a password is not
+  checked; it is never stored, logged or shown. A file deleted or gone
+  since it was listed is skipped. A `.REQ` is read up to 16 KiB and 50
+  lines.
+- **Limits:** files and bytes per session (10 and 50 MiB by default, at
+  most 100 and 256 MiB), and files and bytes per requesting node per day
+  (25 and 100 MiB, at most 1,000 and 1 GiB), counted from the records of
+  the last 24 hours. Whatever the settings, a network answers at most 1,000
+  files and 1 GiB a day: an unproven caller can claim any address. A name
+  over a limit is reported as such, and a file already sent in the session
+  is not sent twice.
+- **Logging.** Every request, answered or refused, is a node-log line with
+  the node, whether the session was secure, the names and the outcome
+  (sent, not found, over the limits, refused), and a record kept 30 days
+  (at most 2,000 each of requests made and received, so a flood of
+  received requests never evicts the requests made here). The FTN status
+  screen shows, per network, whether it answers, how many areas are
+  offered, and its last five requests, made and answered.
+
+**Held items.** The held store keeps packets, files and TICs, each with its
+network, sender, size, time and reason. The **Held** screen lists them, and
+its actions are:
+
+- **[R]elease** re-tosses an item as from a known system. It works on packets
+  only. For a file it says why it can't (issue #1460).
+- **[S]ave to file area** picks a file area and stores the file there as the
+  SysOp's own upload, through that area's normal path. A file held together
+  with its TIC keeps the TIC's description. A name already in the area is
+  refused.
+- **[E]xport** asks for a path on the host and writes the file there with
+  the rules for SysOp uploads (§6.2): written beside the destination and
+  renamed, never over an existing file, no symlink followed, and
+  audit-logged. A folder as the path writes the file into it under its own
+  name. The item stays held until it is deleted.
+- **[D]elete** throws the item away.
+
+The store holds at most 200 items and 256 MiB, enough for a file at the
+64 MiB limit. What doesn't fit is lost with a node-log error and counted on
+the status screen, as before.
+
+**Nodelist.** A network's nodelist (FTS-5000) arrives in one of two ways:
+
+- **By hand:** [N]odelist import on the FTN status screen, or
+  `ftn-import-nodelist`, from a file on the host: the list itself, or a ZIP
+  holding it (the network's `<name>.<ddd>`, or the one list the ZIP holds).
+- **From the nodelist echo**, automatically. A file that arrives by TIC in the
+  network's nodelist echo and passes the TIC checks is handled by its name:
+  - `<name>.<ddd>`, or an archive of it, is a full list;
+  - `<diff name>.<ddd>`, or an archive of it, is a diff.
+
+  An archive's name may end in the day number, in FTS-5000's archive letter
+  and the day's last two digits (`NODELIST.Z89`), or in `.ZIP`. The names
+  are compared case-insensitively, and a file of any other name is not the
+  nodelist's.
+
+  An archive is recognised by content and opened within the 64 MiB nodelist
+  limit. ZIP is opened in-process, and LHA, ARC, 7-Zip, RAR and ARJ through
+  the external tools that open mail bundles (issue #1477). Without the tool,
+  the file is held with the reason. The nodelist echo needs no file area. When it is
+  also mapped to one, every file in it is stored there as well, and a file of
+  any other name is stored only then. Otherwise such a file is held.
+
+What happens to each kind:
+
+- **A full list** has its CRC-16 checked against the first line, as FTS-5000
+  specifies: computed from the second line to the end, before the end-of-file
+  byte, as if every line ended CR LF. A list from the echo whose first line
+  carries no check value fails the check. On a mismatch nothing is imported,
+  the file is held, and the current list stays in use. On a match the list
+  replaces the stored entries, and its raw text is kept, one per network.
+- **A diff** (FTS-5000's `A`, `C` and `D` commands) is applied to the kept
+  raw text. Its first line must equal the kept list's first line, and the
+  result's CRC-16 must match. Then the result becomes the kept list and is
+  imported. If any of this fails, nothing changes: the diff is held, and the
+  status says the network is waiting for a full list. That is the fall-back
+  (§16, "Issue #1154", Decision 5). The next full list ends the wait. A diff
+  whose result is the kept list already (its full list came first) is
+  skipped, without a failure.
+- **A list imported by hand** is kept as raw text too, so later diffs apply
+  to it. Its CRC-16 is checked when its first line carries one, and a
+  mismatch is refused; a hand-made list without a check value is imported.
+
+The FTN status screen shows, per network, the list's day number, when it was
+imported and how (full, diff or by hand), its node count, its verified
+CRC-16, the nodelist echo and names, whether it is waiting for a full list,
+and the last failure.
+
+**Echo lists.** A hub's list of echoes, `.NA` for echomail or `.FA` for file
+echoes, is imported from a path on the host, from the FTN status screen. The
+file holds one `TAG description` per line, with `;` comments. It may be up to
+1 MiB and 10,000 lines. It is read as UTF-8 when it decodes as such, else
+as CP437. Tags are normalised as a board's echo tag is. Invalid lines, a tag
+starting with `%`, and a tag listed twice are skipped and counted. The
+import is a draft editor (§3.5):
+
+- whether the list is echomail or file echoes, from the extension (`.FA` is
+  file echoes, anything else echomail), which the SysOp can switch;
+- a checklist of the tags and their descriptions, where tags already mapped
+  on that network are marked and can't be checked;
+- the Community the new boards or file areas go into.
+
+**[S]ave** creates one board (for `.NA`) or file area (for `.FA`) per checked
+tag in that Community. Each is named from the description, cut to 40
+characters at a word where it can be, or from the tag when there is no
+description or that name is already taken, and is mapped. Then one AreaFix
+or FileFix request with `+TAG` for each tag is queued, split into requests
+of at most 50 commands. Nothing is written before [S]ave. A save that can't
+create everything, an echo whose description and tag are both names
+already taken for example,
+writes nothing and keeps the draft with the reason. Creating a board
+commits, so a failure after the first one was made removes what was made
+before the draft is shown again.
+
+**ROT-13 in the reader** (issue #1473, §16 "Issue #1154", Decision 12). The
+post reader and the reader of a received letter have **[D]ecode ROT-13**, a
+toggle that shows the body ROT-13 decoded. It is offered on every board and
+for every letter, not only FTN ones, since a spoiler in ROT-13 can be
+written anywhere; a post drawn in the ANSI art editor, and a post taken down
+or withdrawn, don't offer it. Only ASCII letters turn; escape sequences and
+pipe codes stay as they are. It is display-only: the stored body never
+changes, nothing about the toggle is stored, and a reply quotes the text as
+written. On a board it holds for the post on screen: stepping to the next or
+previous post shows that post as written.
 
 **Character sets.** Text is decoded by its `^ACHRS` kludge (FTS-5003). Without
 one, the network's default is used, CP437 unless the SysOp sets another.
@@ -2280,9 +3205,14 @@ on character boundaries to FTS-0001's 35 and 71 bytes, except a real-name
 echo's From, which is never cut (above). Inbound text is
 sanitized before display like any other external content.
 
-**Not part of this design:** file echoes (TIC), file requests, acting as a
-hub for downlinks (AreaFix robot, SEEN-BY fan-out to other nodes), nodelist
-publishing, and QWK. Each needs its own decision.
+**Planned: the rest of the FTN round** (§16, "Issue #1154", tracker #1461).
+These are decided in outline and ship before the feature freeze, one stage at
+a time, each live-checked on ReLink. Each stage's PR writes its rules into
+this section; until then the text above is what holds.
+
+- **Stage E:**
+  - QWK offline mail for callers (#1389) -- built, see §6.10;
+  - QWKnet as a node (#1481) and as a hub (#1482) -- built, see §6.11.
 
 ### 6.9 The oneliner wall (issue #1391)
 
@@ -2317,3 +3247,325 @@ need a signed event kind of its own and is a separate, later issue.
   in System settings and governs the logon panel only.
 
 See §16, "Issue #1391 — the oneliner wall".
+
+### 6.10 QWK offline mail (issue #1389)
+
+A caller can take their mail and the boards they follow away as a QWK
+packet, read and answer it offline in a QWK reader such as MultiMail, and
+upload the reply packet the reader makes. Decided in §16, "Issue #1154",
+Decisions 21-23 and 25 and the batch's principle; QWKnet (#1481, #1482)
+builds on the same format code.
+
+**Where.** `[Q]WK offline mail` on the top-level message board list (the
+unfiltered list `[M]essage boards` opens; not a category's or a Community's
+list). Decision 25 named the action `[O]ffline mail`, but that list's `[O]` is
+`[O]rder`, so the key is the first letter of "QWK offline mail". The screen
+shows the packet and reply file names, what is waiting (unread letters,
+unread posts on the boards packets carry), and how many messages earlier
+packets carried that are not yet marked read. Its bar: `[D]ownload packet`,
+`[U]pload replies`, `[M]ark read` (while anything waits to be marked),
+`[C]onferences`, `[R]eport` (after an upload in this call), `[W]eb transfer`
+(when the terminal has Zmodem and the node hands out links) and `[B]ack`.
+The guest account is turned away: its read state and replies would be every
+guest's.
+
+**Transfers** go the way a file area's do (§6.2): Zmodem where the terminal
+has it, otherwise a single-use browser link. The link is a grant like a file
+area's, naming the account and re-checked when used, for a file in no area: a
+packet staged under the file store's staging directory (removed once its
+link is long expired, and at startup), or an upload handed straight to the
+reply reader and never stored.
+
+**Conferences** (Decision 21). Conference 0 is the caller's mail. Each board
+gets a number, per caller, the first time a packet carries it, and keeps it
+(`qwk_conferences`, keyed by the board's content id): a reader files messages
+by number, and renumbering would mix two boards together. A board is carried
+while the caller follows it, unless `[C]onferences` took it out, and a board
+they don't follow is carried when `[C]onferences` put it in; follows are never
+changed. `[C]onferences` is a tick list of every board the caller may read,
+saved with `[S]ave`. Only boards the caller may still read are carried or take
+replies.
+
+**A packet** holds the caller's unread letters (oldest first), then each
+carried board's unread posts as New scan counts them, oldest arrival first,
+up to the SysOp's cap (2,000 messages by default, 50-10,000, **Settings ▸
+Limits & retention**) and 16 MiB of text; the rest wait for the next packet.
+A cross-post is carried once. A carried board the caller has never visited is
+visited when the packet is built, as opening it would be (§6.6): nothing on it
+is new before that, so it adds nothing to that packet and its later posts go
+in the next. A message's number is its local row id (a post's root row, a
+letter's id), which a reply names as its reference.
+
+**Format** (Decision 23). A packet is a ZIP named by the node's QWK BBS ID
+(1-8 letters and digits, a SysOp setting that defaults to the node's display
+name cut to fit) holding `CONTROL.DAT`, `MESSAGES.DAT` (the Qmail copyright
+block, then 128-byte header and text blocks, lines ended by 0xE3), an
+`NNN.NDX` per conference and `PERSONAL.NDX` (block numbers as Microsoft binary
+singles), `DOOR.ID` (`MIXEDCASE = YES`), QWKE's `TOREADER.EXT` (per-conference
+flags: `pP` for mail; `aO` for a board, `R` where the caller can't post, `E`
+for a shared or FTN board, `L` otherwise) and a short `HELLO`. Text is CP437;
+a character it lacks is written `?`. A To, From or Subject longer than QWK's
+25 characters gets a QWKE `To:`/`From:`/`Subject:` line at the top of the text,
+followed by a blank line. Posts are carried as a reader with colour off sees
+them. Files a post or letter points at follow its text as lines, each as the
+caller could open it now: one in an area closed to them is not named. A
+reply's To is the author of the post it answers.
+
+**Read state** (Decision 22). Building a packet marks nothing read; it
+records what the packet carried (`qwk_sent`). The next reply packet that can
+be read, or `[M]ark read` (after a yes/no), marks every one of them read -- a
+post as opened (`record_post_opened`, so the copies of a cross-post too), a
+letter as read -- and empties the list. A download while messages are still
+listed asks whether to include them again; without them, the packet carries
+only what no packet carried. At most 20,000 messages are listed per caller.
+
+**Reply packets are untrusted input.** The reader (`netbbs.qwk.rep`) bounds
+the upload (2 MiB), the `.MSG` inside it (4 MiB, measured as it inflates,
+whatever the ZIP claims), its members (32), its messages (200) and each text
+(a post's 200,000 bytes). The first block must carry this node's BBS ID. A
+damaged block count ends the walk, reported, since nothing after it can be
+found again. Text is decoded as CP437 and control characters are dropped. The
+conference is the header's ASCII number field, else its binary word. A QWKE
+`To:` or `Subject:` line is used only where it continues the header's 25
+characters; a `From:` line is never used: a reply is always its uploader's.
+A packet that can't be read posts nothing and marks nothing read.
+
+**Each reply** goes the way the same message written online goes, and the
+report names what became of it (posted, held for a moderator, sent, or
+refused and why):
+
+- In a board's conference: refused for a board the caller may not read (or
+  a number they were never given), a private message (a board has none: such
+  a message is written as a letter), a blank subject or text; then the
+  board's own checks before `[P]ost` -- closed, write level, name and age
+  gates, the real-name refusal (#1443), the origin's posting rule. A reference
+  to a post the caller can still see makes it a reply; to one gone, it starts
+  a thread, and the report says so. It is then created by `create_post`
+  (held on a moderated board; the verified name frozen as for any post,
+  #1453), marked read for its author, signed onto Link on a Linked board when
+  Link is on, and queued for its FTN network.
+- In conference 0, a letter, after Mail's own gate: a reply to a letter the
+  caller received goes back to its writer -- locally, over Link (checked as
+  `[R]eply` checks it), or as netmail -- and a letter from the BBS takes no
+  reply. Otherwise the To line names a local account (`SysOp` as the online To
+  prompt reads it) or an FTN address; a new letter to another BBS is written
+  online.
+
+The same reply uploaded twice posts once: what each upload posted is
+remembered by digest for 90 days, up to 2,000 per caller. A QWKE reader's
+`TODOOR.EXT` `AREA n D` takes conference *n* out of the caller's packets
+(`a`, `p` or `g` puts it back); unknown numbers are ignored.
+
+See §16, "Issue #1154 — the FTN round before the feature freeze".
+
+### 6.11 QWKnet (issues #1481 and #1482)
+
+NetBBS takes part in QWK networks -- DOVE-Net and the other networks
+Synchronet systems run -- as a node of a hub, and as a hub other systems
+call. Decided in §16, "Issue #1154", Decision 24 (node and hub, conferences
+mapped to boards like echoes), with Decision 23's format and the batch's
+principle that what arrives is untrusted. It reuses §6.10's packet and
+reply-packet code.
+
+**How QWKnet works** (researched 2026-10-23 from Synchronet's wiki pages on
+DOVE-Net, QWKnet and the QWK format, and its `qnet-ftp.js`, `qnet-http.js`
+and `qwk.ssjs`). A node has an account on its hub's BBS named after the
+node's QWK ID and marked as a network account (Synchronet's `Q`
+restriction: its reply packets may carry any author name, and it sees only
+networked conferences). On each call the node uploads a reply packet named
+for the hub (`VERT.REP`, holding `VERT.MSG`, whose first block is the hub's
+ID) and downloads the hub's packet (`VERT.QWK`); the hub counts the packet
+sent once the transfer completes. Conference 0 is mail; the other
+conferences are the hub's sub-board numbers (DOVE-Net's are 2001-2030).
+Synchronet carries a message's identity in `HEADERS.DAT`, an INI file in
+the packet keyed by each header's byte offset: `Message-ID`,
+`In-Reply-To`, `WhenWritten`, `Sender`, and `SenderNetAddr`, the route back
+to where the message was written, nearest first. Older systems carry the
+same as `@MSGID:`, `@REPLY:`, `@TZ:` and `@VIA:` lines at the top of the
+text. A system drops a message whose route names it ("circular path"). A
+message written on a node ends with a `---` line and a tagline
+(` ■ Synchronet ■ <tagline>`), and its header's last byte is `*`. The
+transport is whatever the hub offers: Synchronet nodes call with
+`qnet-ftp` (FTP: `STOR vert.rep`, `RETR vert.qwk`) or `qnet-http` (HTTP or
+HTTPS against the hub's `qwk.ssjs`, below).
+
+**A network record** (`qwknet_networks`, **Settings ▸ DOVE-Net and QWKnet**)
+holds the network's name; this node's QWK ID there (2-8 letters and digits,
+starting with a letter: the login at the hub, and how routes name this
+node); the hub's QWK ID, host, port and transport, and the password of this
+node's account at the hub; the poll interval (240 minutes by default,
+15-1,440); the tagline (the node's name when empty); whether text CP437
+lacks goes out as UTF-8 (below; on by default); and whether node accounts
+may call. A network with no hub ID has no uplink: this node is that
+network's top hub. A network is off until enabled. A new record starts as
+DOVE-Net through Vertrauen (`VERT`, `vert.synchro.net`, HTTPS).
+
+**Calling a hub.** NetBBS speaks what Synchronet's own nodes speak, and
+invents nothing:
+
+- **HTTPS or HTTP**, as `qnet-http` does it, with Basic authentication:
+  `POST /qwk.ssjs` with the reply packet as the body (200), `GET /qwk.ssjs`
+  for the packet (200, or 204 when nothing waits), then
+  `POST /qwk.ssjs?received=<bytes>` once the packet is tossed (204), which is
+  what makes the hub count it sent. Redirects are not followed, so the
+  password goes only to the host the SysOp named. Plain HTTP sends the
+  password readable and is offered only for hubs without TLS.
+- **FTP or FTPS**, as `qnet-ftp` does it. Passive mode only: an active-mode
+  data connection would have the hub connect to this node, so `PORT` is
+  never sent. The data connection goes to the control connection's address,
+  never to an address a `PASV` reply names, so a hub can't point this node
+  at a third host. FTPS adds `AUTH TLS`, protects the data connection too,
+  and checks the certificate against the system's authorities.
+- **Not BinkP.** Two NetBBS systems already reach each other over HTTPS, and
+  a hub's FTP or HTTP is what every existing node speaks, so a BinkP path
+  would be a protocol no other QWKnet system uses.
+
+Every network operation has a timeout, and a downloaded packet stops at
+64 MiB.
+
+**The mailer** (`netbbs.qwknet.mailer`) calls each enabled network's hub
+when the poll interval has passed, when posts wait to go up and the last
+call was at least 15 minutes ago, or at once on **[P]oll now**. A call
+uploads first, and moves the upload cursor only once the hub has taken the
+reply packet; it tosses the fetched packet before telling the hub it
+arrived. An FTP hub counts a packet as delivered once it is fetched, so
+every packet is first written to an inbound spool (`.qwknet-inbound`, as
+§6.8's for FTN) and tossed from there at the next start if this node stops.
+A call cut off part way therefore loses nothing, and what comes twice is a
+duplicate. A failed call is retried after 1, 2, 4 ... minutes,
+never later than the poll interval. Each call's outcome is stored on the
+network and listed.
+
+**Conferences map to boards** (`qwknet_conferences`): one conference of one
+network per board, by the board's content id. A board is local, Linked, FTN
+or QWKnet, never two (§16 "Issue #166", Decision 3, as extended by "Issue
+#1154"): mapping refuses a Linked or FTN board, and Link and FTN refuse a
+board that carries a conference. The network's **[M]ap conferences** lists
+the boards that may carry one; picking a board asks for its number, and an
+empty line makes it local again (its posts stay). Polls are not offered on a
+QWKnet board, as on an FTN board: QWKnet's vote packets are not carried.
+
+**Tossing** -- a hub's packet on the node, a node's reply packet on the
+hub -- goes message by message, each in its own transaction. A message that
+fails for a reason nobody foresaw is held with that reason, and the rest of
+the packet goes on:
+
+- **Untrusted and bounded.** Packets are read by §6.10's strict readers.
+  Text is CP437, or UTF-8 where `HEADERS.DAT` says `Utf8`; control
+  characters are dropped, and Synchronet's Ctrl-A colour codes with them.
+  `HEADERS.DAT` values are cut at 1,024 characters, and its sections and
+  fields are bounded. A hub's packet must be the hub's: one that can't be
+  read, or whose `CONTROL.DAT` names another BBS ID, is held whole (the
+  newest 10 per network). A node's reply packet must carry the hub's ID in
+  its first block and is bounded by the node's own limit (4 MiB by default)
+  as it arrives; one that can't be read is refused with the reason, and
+  nothing in it is used.
+- **The route** is the system the message came from (the hub, or the node
+  that uploaded it), then its `SenderNetAddr` or `@VIA:`, read as QWK IDs up
+  to 32 hops. A message whose route names this node is dropped as a loop.
+- **Duplicates** are dropped by Message-ID (`HEADERS.DAT` or `@MSGID:`),
+  else by a digest of the conference, author, subject, date and text, per
+  network (`qwknet_seen`, kept a year). A message carrying a Message-ID this
+  node gave out is its own post coming back.
+- **Posting** is on the board carrying the conference, through
+  `create_labelled_post`: held on a moderated board, and dated by the
+  message (`WhenWritten` with its offset, else the header's date in the
+  node's time zone; never later than now). The author is labelled
+  `Name (ORIGIN)`: the name the message carries and the QWK ID at the far end
+  of its route, where it was written. It never contains `@`, which names a
+  Link address. A node's messages carry the names of its own callers -- a
+  network node speaks for them, as on Synchronet -- and the node's ID shows
+  where they came from.
+- **Threads** follow `In-Reply-To`/`@REPLY:` to the post with that Message-ID
+  on the same board, else the header's reference: the hub's message number
+  in a hub's packet, this node's in a node's reply packet.
+- **An unmapped conference** is held per conference (`qwknet_held`, the
+  newest 2,000 messages per network, for 30 days), like FTN's unknown
+  echoes. Once a board carries it, **[R]e-toss** under **[H]eld** tosses its
+  messages through the same checks; **[D]elete** drops them.
+- **Mail.** A hub's conference 0 is mail for this node: to `SYSOP` or this
+  node's QWK ID it goes to the SysOp, to an account's name to that account
+  (as external mail, labelled like a post), and anything else -- routed
+  `NETMAIL`, a name with no account, a full mailbox -- is held. Conference 0
+  in a node's reply packet (Synchronet control messages, routed netmail) is
+  not carried. Votes (status `V`) are skipped.
+
+**Out.** Every post that becomes visible on a mapped board of an enabled
+network -- written or approved here, or tossed in -- is numbered in
+`qwknet_outbound` by `queue_post_if_qwknet`, which is called beside the FTN
+scanner wherever a post becomes visible: once per post, and never for an
+edit. Each destination keeps a cursor into those numbers, the hub's
+(`uplink_seq`) and each node's (`sent_seq`). A destination never gets a
+post that came from it (what the hub sent never goes back up, what a node
+sent never goes back to it), nor one whose route names it.
+
+- **To the hub**, in the reply packet, up to 1,000 messages and 3.5 MiB of
+  text a call, the rest on the next: the
+  author's name (a local username, or the name a node's message carries),
+  the conference, the hub's number of the message it answers as the
+  reference, and `HEADERS.DAT` with `Message-ID`, `In-Reply-To`, `Sender`,
+  `To`, `Subject` and, for a node's message passed on, `SenderNetAddr`. A
+  post written here gets the Message-ID `<content-id.row@OURID>`, a `---`
+  line, ` ■ NetBBS ■ <tagline>` and the header's network tagline flag. No
+  body kludges are written: `HEADERS.DAT` carries them, as Synchronet 3.15
+  and later read it. It names no origin for a post written here, which is
+  the calling node by definition: Synchronet would put the node's ID in front
+  of one and make the route name the node twice.
+- **A hub that refuses the size** (HTTP 413, FTP 552) is offered half as much
+  in the same call, and no more than it took from then on until this node
+  restarts. A single message it still refuses is held as a packet with the
+  reason, and the queue goes on. FTP 552 also means a full disk. For a packet
+  of 64 KiB or less it is therefore a failed call like any other, and a larger
+  single message is passed over: held once the hub takes a packet behind it,
+  offered again next call if none is taken. Copies of the newest ten are kept,
+  apart from the hub's own packets that could not be read.
+- **A caller's text stays text** (#1632). Synchronet takes every line starting
+  `@` at the top of a message for a kludge, and `To:`, `From:` or `Subject:`
+  for a header, skipping blank lines before them. Such a first line goes out
+  with a space in front, so it neither names another origin nor disappears.
+  Coming in, a message with a `HEADERS.DAT` section keeps such a line as text
+  unless it repeats what its headers say.
+- **CP437, or UTF-8 when it doesn't fit** (#1634). A message whose text,
+  subject and names CP437 can carry goes out as CP437, unless a message ID in
+  its `HEADERS.DAT` is not plain ASCII. Any other goes out as UTF-8, its lines
+  ended by LF and `Utf8: true` in `HEADERS.DAT`, which is how Synchronet
+  writes and reads one. With the network's **UTF-8** set to
+  *never*, characters CP437 lacks become `?`. In a CP437 message a name or
+  subject beyond ASCII is left out of `HEADERS.DAT` and carried by the header
+  and its QWKE line, and such a message ID is left out: Synchronet would
+  otherwise read the text as UTF-8 too.
+- **To a node**, in its packet `<OURID>.QWK`: the conferences it carries
+  (QWKE flags `aOE`), up to its packet size (2,000 messages by default,
+  50-10,000) and 16 MiB of text, each message numbered by its local row id.
+  The packet built is kept and served again until the node confirms it, and
+  the node's cursor moves only then.
+
+**The hub** (#1482). Node accounts (`qwknet_nodes`, the network's
+**[N]odes**) log in with their QWK ID -- unique across networks, since the
+login is how a call finds its network -- and a password kept only as an
+Argon2id hash. Each has its conferences (all of the network's when
+created), its packet size and its reply-packet limit, and starts from the
+newest queued post rather than the backlog. Nodes call `/qwk.ssjs` on the
+web listener, which speaks exactly what Synchronet's `qwk.ssjs` speaks: a
+Synchronet node uses its stock call-out command
+`?qnet-http -s %s <host> <password>`, and a NetBBS node its HTTPS
+transport. Every request is a login; there is no anonymous access, and only
+an enabled account on an enabled network that serves nodes gets in. A
+source address that fails 10 logins in 15 minutes is refused for the rest of
+that window (429), at most 4 requests run at once (503 past that), and the
+password is checked on the shared Argon2 pool. A node's reply packet is
+tossed at once and answered 200 with what it came to, and the account shows
+its last fetch, upload and outcome.
+
+**No FTP server.** Serving packets over FTP would mean embedding an FTP
+server -- a second listener, with `PORT` and `PASV` data connections to get
+right -- for what one route on the existing web listener does. Synchronet
+nodes have called hubs over HTTP since `qnet-http` (2019). Basic
+authentication sends the password readable, so a hub's web listener belongs
+behind TLS, as it already does for callers' logins; the SysOp Handbook says
+so where node accounts are set up.
+
+**Not carried:** routed QWKnet netmail (`NETMAIL` with a `name@ID` line) and
+mail between a hub and its nodes; Synchronet's control messages (`ADD`,
+`DROP` and the rest); vote and poll packets (`VOTING.DAT`); file requests
+and attachments; and messages passed between two networks.

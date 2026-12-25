@@ -4,10 +4,21 @@ Per-node SQLite database wrapper.
 
 from __future__ import annotations
 
+import logging
 import sqlite3
+import time
 from pathlib import Path
 
 from netbbs.storage.migrations import MIGRATIONS
+
+_logger = logging.getLogger(__name__)
+
+#: How long an open that has migrations to run waits for another process's
+#: write lock while the schema version stands still (issue #1628). Every
+#: migration the other process finishes starts the wait again, so this bounds
+#: one migration, not the whole upgrade: one that rewrites a large table can
+#: hold the lock far longer than the 5 s busy timeout.
+_UPGRADE_WAIT_SECONDS = 300.0
 
 
 class DatabaseIntegrityError(Exception):
@@ -58,6 +69,11 @@ class Database:
         # For a migration that rewrites stored text the way the application
         # now reads it: issue #711 reindexes post bodies as plain text.
         self.connection.create_function("netbbs_plain_post_body", 1, _plain_post_body, deterministic=True)
+        # For the migration that freezes carried posts' verified names: the
+        # Link trust subject a `user@<home node>` author label names.
+        self.connection.create_function(
+            "netbbs_link_user_subject_id", 1, _link_user_subject_id, deterministic=True
+        )
         self._apply_migrations()
 
     def _configure_pragmas(self) -> None:
@@ -66,7 +82,7 @@ class Database:
         # process case (an admin script run against a live node's
         # database file), not for concurrency between sessions within
         # this one process/connection.
-        self.connection.execute("PRAGMA journal_mode = WAL")
+        self._enable_wal()
         # SQLite ignores declared foreign keys by default unless this is
         # set on every connection that needs them enforced.
         self.connection.execute("PRAGMA foreign_keys = ON")
@@ -83,37 +99,100 @@ class Database:
         # (an admin script, not routine node operation), not a hot path.
         self.connection.execute("PRAGMA busy_timeout = 5000")
 
-    def _apply_migrations(self) -> None:
-        current_version = self.connection.execute("PRAGMA user_version").fetchone()[0]
-        latest_version = len(MIGRATIONS)
-        if current_version > latest_version:
-            raise RuntimeError(
-                f"database schema version {current_version} is newer than this "
-                f"NetBBS build supports ({latest_version})"
-            )
+    def _enable_wal(self) -> None:
+        """Switch the file to WAL, which it then stays in.
 
-        pending = MIGRATIONS[current_version:]
-        for offset, migration in enumerate(pending):
-            new_version = current_version + offset + 1
-            # executescript() commits any transaction which was already open,
-            # so the transaction must be part of the script itself. Updating
-            # user_version before COMMIT keeps both schema changes and the
-            # recorded version in the same atomic unit.
-            script = (
-                "BEGIN IMMEDIATE;\n"
-                f"{migration.sql}\n"
-                f"PRAGMA user_version = {new_version};\n"
-                "COMMIT;"
-            )
+        Two processes creating one database can both try the switch. SQLite
+        refuses the second at once, without its busy handler, because waiting
+        inside the statement could deadlock (issue #1628). Asking again does
+        not, and finds the file switched."""
+        deadline = time.monotonic() + 5.0
+        while True:
             try:
-                self.connection.executescript(script)
-            except sqlite3.Error:
-                # A failing statement leaves the explicit transaction open.
-                # Roll it back so no earlier statement in this migration is
-                # retained and the connection remains usable by callers/tests.
-                if self.connection.in_transaction:
-                    self.connection.rollback()
-                raise
+                self.connection.execute("PRAGMA journal_mode = WAL")
+                return
+            except sqlite3.OperationalError as exc:
+                if not _is_busy(exc) or time.monotonic() >= deadline:
+                    raise
+            time.sleep(0.01)
+
+    def _supported_schema_version(self) -> int:
+        """The file's schema version; `RuntimeError` if this build is too old for it."""
+        version = self.connection.execute("PRAGMA user_version").fetchone()[0]
+        if version > len(MIGRATIONS):
+            raise RuntimeError(
+                f"database schema version {version} is newer than this "
+                f"NetBBS build supports ({len(MIGRATIONS)})"
+            )
+        return version
+
+    def _apply_migrations(self) -> None:
+        """Bring the schema up to this build, one transaction per migration.
+
+        Another process may be doing the same (the service restarts while
+        someone opens `netbbs.admin`), so a version read before the write lock
+        is held is only a guess (issue #1628). Each migration checks it again
+        under the lock and does nothing if it has moved; this then carries on
+        from the version found, and waits while the other holds the lock."""
+        version = self._supported_schema_version()
+        if version == len(MIGRATIONS):
+            return
+
+        self.connection.create_function("netbbs_require_schema_version", 2, _require_schema_version)
+        waiting_since = time.monotonic()
+        announced = False
+        while version < len(MIGRATIONS):
+            try:
+                self._apply_migration(version)
+                found = version + 1
+            except sqlite3.Error as exc:
+                # The version tells what went wrong. It moved: another process
+                # ran this migration. It did not, and the lock was taken: one
+                # may be running it now. Anything else is a real failure.
+                found = self._supported_schema_version()
+                if found == version:
+                    if not _is_busy(exc):
+                        raise
+                    waited = time.monotonic() - waiting_since
+                    if waited >= _UPGRADE_WAIT_SECONDS:
+                        raise sqlite3.OperationalError(
+                            f"database is locked: another process has kept it locked for {waited:.0f} "
+                            f"seconds, so it could not be upgraded from schema version {version} "
+                            f"to {len(MIGRATIONS)}"
+                        ) from exc
+                    if not announced:
+                        _logger.warning(
+                            "Waiting for another process to release the database at %s before upgrading it",
+                            self.path,
+                        )
+                        announced = True
+                    continue
+            version = found
+            waiting_since = time.monotonic()
+
+    def _apply_migration(self, version: int) -> None:
+        """Run the migration that takes the schema from `version` to the next,
+        or raise `sqlite3.Error` with nothing changed."""
+        # executescript() commits any transaction which was already open,
+        # so the transaction must be part of the script itself, and so must
+        # the version check. Updating user_version before COMMIT keeps both
+        # schema changes and the recorded version in the same atomic unit.
+        script = (
+            "BEGIN IMMEDIATE;\n"
+            f"SELECT netbbs_require_schema_version(user_version, {version}) FROM pragma_user_version;\n"
+            f"{MIGRATIONS[version].sql}\n"
+            f"PRAGMA user_version = {version + 1};\n"
+            "COMMIT;"
+        )
+        try:
+            self.connection.executescript(script)
+        except sqlite3.Error:
+            # A failing statement leaves the explicit transaction open.
+            # Roll it back so no earlier statement in this migration is
+            # retained and the connection remains usable by callers/tests.
+            if self.connection.in_transaction:
+                self.connection.rollback()
+            raise
 
     def check_integrity(self) -> None:
         """
@@ -150,6 +229,19 @@ class Database:
         self.close()
 
 
+def _is_busy(exc: sqlite3.Error) -> bool:
+    """Whether SQLite gave up because another connection holds a lock. The low
+    byte is the primary code; the rest says which kind of busy it was."""
+    return (getattr(exc, "sqlite_errorcode", None) or 0) & 0xFF == sqlite3.SQLITE_BUSY
+
+
+def _require_schema_version(found: int, expected: int) -> None:
+    """The SQL function a migration's script calls first, under the write
+    lock: raising is what stops the rest of the script from running."""
+    if found != expected:
+        raise RuntimeError(f"schema version is {found}, not {expected}")
+
+
 def _plain_post_body(body: str | None) -> str | None:
     """`netbbs.rendering.post_body.plain_post_body`, as the SQL function
     `netbbs_plain_post_body` migrations may call. Imported late: storage
@@ -159,3 +251,18 @@ def _plain_post_body(body: str | None) -> str | None:
     from netbbs.rendering.post_body import plain_post_body
 
     return plain_post_body(body)
+
+
+def _link_user_subject_id(author_label: str | None) -> str | None:
+    """`TrustSubject.user(home, user).subject_id` for a carried author label
+    `user@<home node fingerprint>`, as the SQL function
+    `netbbs_link_user_subject_id` migrations may call; `None` for a label
+    with no `@` or an empty half. Imported late, as `_plain_post_body` is."""
+    if author_label is None:
+        return None
+    local_user_id, separator, home = author_label.rpartition("@")
+    if not separator or not local_user_id or not home:
+        return None
+    from netbbs.link.trust import TrustSubject
+
+    return TrustSubject.user(home, local_user_id).subject_id

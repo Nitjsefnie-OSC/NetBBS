@@ -587,6 +587,15 @@ def test_a_destination_on_another_device_than_when_chosen_is_refused(db_path, id
     assert list(destination.iterdir()) == []
 
 
+def test_a_shortened_outcome_keeps_the_reason_after_a_long_path():
+    """The history cell is short and the path comes first, so cutting the
+    end lost what was wrong (issue #1635)."""
+    short = bs._short(f"/{'deep/' * 80}backups is no longer on the disk; is that disk unmounted?")
+
+    assert len(short) == bs._MAX_REASON_CHARS
+    assert short.startswith("/deep/") and "..." in short and short.endswith("is that disk unmounted?")
+
+
 def test_one_history_row_per_scheduled_run_even_when_retention_fails(db_path, identity_dir, monkeypatch):
     _enable(db_path, keep=1)
     assert run_scheduled_backup_pass(db_path, identity_dir, now=_at(2026, 9, 21, 3, 5)) == "succeeded (scheduled)"
@@ -610,6 +619,24 @@ def test_a_lone_scheduled_failure_shows_on_the_backup_screen(db, lane, sysop, tm
 
     text = _normalized_visible(_written_text(session))
     assert "RECENT BACKUPS" in text.upper() and "scheduled run skipped" in text
+
+
+def test_a_scheduled_backup_without_a_missing_file_says_so(db, lane, sysop, identity_dir, caplog):
+    from netbbs.files.areas import create_file_area
+    from netbbs.files.entries import upload_file
+
+    entry = upload_file(db, create_file_area(db, "Games", creator=sysop), sysop, "game.zip", b"content")
+    Path(entry.storage_path).unlink()
+    save_schedule(db, BackupSchedule(frequency="daily", hour=3), now=_at(2026, 9, 20, 10, 0))
+
+    outcome = run_scheduled_backup_pass(db.path, identity_dir, now=_at(2026, 9, 27, 10, 0))
+
+    assert outcome == "succeeded (scheduled); 1 stored file missing or damaged"
+    assert '"game.zip" in file area "Games": missing' in caplog.text
+    session = _tall(["o", "f", "b", "b", "b"])
+    asyncio.run(admin_menu(session, lane, sysop, node_controls=None))
+    text = _normalized_visible(_written_text(session))
+    assert "RECENT BACKUPS" in text.upper() and "1 stored file missing or damaged" in text
 
 
 # -- review round 2 ------------------------------------------------------------

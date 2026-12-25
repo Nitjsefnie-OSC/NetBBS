@@ -216,6 +216,22 @@ Migrations are append-only. Never edit an already-shipped migration. The
 database `user_version` is compared with the build's migration set, and a
 database from a newer build must fail startup with a clear error.
 
+A `user_version` read before the write lock is held is only a guess: another
+process may be upgrading the same file (issue #1628). Each migration's script
+therefore checks it again after `BEGIN IMMEDIATE`, through a SQL function that
+raises when it has moved, and the caller carries on from the version it finds.
+The check has to be inside the script, because `executescript()` commits a
+transaction opened before it. Two related SQLite facts:
+- the lock is free for an instant between two migrations, but a waiter polls
+  only every 100 ms or so and can miss every gap, so the 5 s busy timeout can
+  run out during an upgrade made of short migrations;
+- the first switch of a file to WAL fails at once with "database is locked"
+  when two connections try it together, whatever the busy timeout.
+
+To force such an overlap in a test, act from a connection's trace callback:
+SQLite reports `BEGIN IMMEDIATE` before it takes the lock
+(`tests/test_upgrade_race.py`).
+
 A matching `user_version` does not prove the physical schema is intact if
 someone manually changed or rewrote old migrations. There is currently no
 stored schema fingerprint. Treat manual schema changes as unsupported.
@@ -498,15 +514,12 @@ password, application-level keypair, and SSH public-key authorization paths.
 Registration and login share throttling before expensive password hashing.
 
 SSH's own keyboard-interactive registration (`netbbs.net.ssh.
-_NetBBSSSHServer`) is single-shot, unlike Telnet/web's `netbbs.net.
-login_flow._register_new_account`: every *fixable* validation failure
-(password too short, mismatch) ends the whole attempt with "reconnect to
-try again" rather than looping in place. This isn't a missing feature to
-fix -- it follows from the auth-layer's own protocol shape (registration
-happens *during* an auth exchange that must always end by failing, so
-there is no live connection left to retry against) -- but any future
-change assuming SSH registration retries the way Telnet/web's does will
-be wrong. Two distinct text channels exist pre-auth over SSH, not one:
+_NetBBSSSHServer`) happens *during* an auth exchange that must always end
+by failing. A name or password that can be corrected is asked for again
+within that exchange, as Telnet/web's `netbbs.net.login_flow.
+_register_new_account` does, by returning another challenge. Once the
+exchange ends, with an account or without one, there is no connection left,
+so its last words are always "reconnect". Two distinct text channels exist pre-auth over SSH, not one:
 `send_auth_banner` (called from `begin_auth`, before any auth method is
 tried) is the proven mechanism for real multi-line content -- the
 welcome banner itself uses it, though as **plain text, not ANSI**
@@ -815,6 +828,15 @@ File contents are content-addressed filesystem blobs; SQLite stores metadata.
 Deleting metadata does not automatically mean a blob is unreferenced. Blob
 garbage collection is a separate operation.
 
+A blob's presence proves neither that it is whole nor that it is unclaimed
+(issue #1619). Both ways into storage (`store_bytes`,
+`move_temp_file_into_storage`) write elsewhere and rename, accept an existing
+blob only when its size matches, and renew its modification time when they
+reuse it. Clean-up relies on that time: it covers the gap between storing the
+bytes and inserting the row, so a new path that reuses a blob must renew it
+too. Clean-up reads the reference first and the time last; the other order
+misses a reuse that lands in between.
+
 Incoming transfers:
 
 - stream directly to a same-filesystem `.incoming` path;
@@ -911,6 +933,22 @@ the same stdout the member content arrives on. Anything an installed tool
 cannot do is "no description", never a failed upload.
 
 A tool's presence on `PATH` is the SysOp's opt-in; NetBBS installs none.
+
+That sandbox is `netbbs.files.extract` since issue #1477, which also opens FTN
+mail bundles and nodelist archives with it (list, then one stdout run per
+member). Two tool behaviours shape that path:
+
+- `7z e -so` exits 0 and prints nothing for a member name it doesn't find, so
+  every member is checked against the size its listing gave. Without that, a
+  name the tool spells differently from its own listing reads as an empty
+  member rather than a failure.
+- `lha`, `unrar` and `nomarch` match member arguments as wildcards, and `lha`
+  has no `--`. A listed name with `*?[]`, a leading `-`, or anything but
+  printable ASCII refuses the whole archive instead of reaching argv. 7-Zip
+  gets `-spd` (exact names) and `--`.
+
+ARC has no tool that lists reliably, so its headers are walked in Python, and
+`nomarch -p`'s single stream is split by the sizes they give.
 
 Descriptions are normalized at the domain boundary (control/bidi characters
 stripped, ≤10 lines, ≤ the Link `file_descriptor` byte cap) rather than only at
@@ -1068,6 +1106,19 @@ it is `astimezone` that runs off the representable range and raises
 `OverflowError`, so the failure does not come from the parse step where one
 would look for it.
 
+**A stored post or file date is not necessarily a UTC date (issue #1631).**
+Carried dates are stored through `carried_utc_iso` now, but rows from before
+that hold whatever their origin signed: an offset, or text that is no date. No
+migration rewrites them, so anything new that reads `posts.created_at` or
+`files.created_at` has to cope. Show it with `content_date_for_display`, which
+says "unknown date", never `format_for_display`, whose `ValueError` takes the
+whole page down. A good UTC date can fail there too: `9999-12-31` runs off the
+calendar in a zone east of UTC. Compare ages with `julianday()` on both sides,
+never as text; it is null for an unreadable date, and such a row does not
+expire, in the sweep and in every count alike (`COALESCE(... >= ..., 1)`).
+Feed order is still text order, so an old row with an offset can be listed up
+to a day out of place.
+
 **The trade-off is deliberate and belongs in the docs, not in a comment.** A
 stale entry stays listed until somebody tries to fetch it. Listing reports what
 the origin last announced; the first fetch attempt reconciles that with what it
@@ -1122,10 +1173,11 @@ messages.
   must not assume a group has all its copies: a copy deleted on both sides
   is gone while its siblings stay. Sent collapses a group to one row by its
   newest copy (`_load_mail_rows`, `search_mail`), so anything that acts on
-  a Sent row -- delete, mark -- must act on `_MailRow.ids`, every copy.
+  a Sent row -- delete, mark -- must act on `_MailRow.keys`, every copy.
 - A letter is deleted for good only by `netbbs.mail._remove_letters_without_commit`,
   which also removes its `mail_search` entry (issue #824) and its
-  `mail_file_refs` rows (issue #830). `mail_messages` has no AUTOINCREMENT,
+  `mail_file_refs` rows (issue #830), its `qwk_sent` entry and its
+  `ftn_attach_waits` numbers (issue #1626). `mail_messages` has no AUTOINCREMENT,
   so a freed id is reused by the next letter; any new per-letter side table
   must be cleaned there, not by a foreign key: `mail_messages` stays
   unreferenced so that rebuilding it never cascades.
@@ -1236,20 +1288,34 @@ canonical label if it does not. Moderation and addressing remain
 canonical-only.
 
 For channels requiring `verified_and_displayed`, the verified real-name unit
-is generated only from the trusted attestation record. The server-produced
-color and reserved marker are the anti-forgery boundary. Live send and `/me`
-revalidate current participation requirements so a session cannot keep
-posting after policy or attestation changes.
+is generated only from the trusted attestation record -- for a stored record
+(post, upload, chat line) from the copy this node froze from it when the record
+was written (`attestation.verified_name_unit`, issue #1453), never from the
+account's current attestation. The server-produced color and reserved marker
+are the anti-forgery boundary, so the frozen columns (`posts.author_*_name`,
+`files.uploader_*_name`, `channel_messages.author_verified_name`) are written
+only by this node's own write paths and never from a peer's payload; a new
+write path for one of those records must freeze too, and a new revision path
+must copy its root's values (`posts.frozen_author_of`). Every line entered
+in a channel asks its entry rules again (`chat_flow._live_send_refusal`), so a
+session cannot keep posting after policy or attestation changes.
 
 `_chat_loop` holds one `Channel` snapshot (a frozen dataclass) for the whole
 session. Anything rendered from it that can change mid-session — topic,
-`min_age`/name-requirement gates, visibility — must re-fetch fresh via
-`get_channel_by_name` at render/check time rather than trust the snapshot,
-or the change silently never appears (or never takes effect) until the
-channel is re-joined. Hit twice already: `_meets_live_participation_
-requirements` (age/name gates) and `_render_chat_status_line` (topic).
-Anything new that reads channel-level mutable state from a long-lived chat
-session needs the same treatment.
+the entry rules, visibility — must re-fetch fresh via `_fresh_channel` (by
+`channel_id`) at render/check time rather than trust the snapshot, or the
+change silently never appears (or never takes effect) until the channel is
+re-joined. Anything new that reads channel-level mutable state from a
+long-lived chat session needs the same treatment.
+
+Boards and file areas have the same trap (issue #1625), and the domain
+functions take the snapshot as an argument. A function that writes, or loads a
+page, starts from `boards.current_board` / `files.areas.current_file_area` and
+uses nothing else of what it was handed; a write does so after `BEGIN
+IMMEDIATE`. `board_flow._board_screen` and `file_flow._area_screen` keep what
+they offer in one `_BoardRights` / `_AreaRights` value and replace it in
+`_look_again` after each key and before each draw: a new condition on an action
+goes into that value, not into a local computed on entry.
 
 ### MRC bridge (issue #275)
 
@@ -1693,6 +1759,129 @@ session needs the same treatment.
   advance between them. The development hub's TLS port is self-signed and
   its handshake refuses a client version below `1.2.9` with `OLDVERSION`.
 
+### BinkP sessions: batches, partial results, TLS pins (issues #1467-#1469)
+
+- **Multi-batch bookkeeping is per batch number, both ways.** `_Transfer`
+  keeps this side's `batch` and the remote's `rx_batch` apart, because a
+  remote that has seen this side's `M_EOB` may start its next batch before
+  this side has noted its own `M_EOB` as written (the drain is still
+  pending). A file or `M_EOB` arriving after the remote's `M_EOB` is the
+  remote's next batch. The end rule both sides must reach independently: a
+  batch is over once both `M_EOB`s are in and every file sent in it is
+  confirmed; another follows only if a file moved in it either way. Test
+  against hand-written remotes that read the node's frames in any order
+  (`_node_batch` in `tests/test_ftn_binkp_multibatch.py`): the node's
+  `M_GOT` and its own batch interleave.
+- **A remote claiming binkp/1.1 may hang up after one batch.** End of file
+  while nothing of this side is in flight and a batch has completed is a
+  completed session, and a failed write of the next `M_EOB` to it is
+  ignored. Without that, every call to such a mailer would fail after the
+  mail had moved.
+- **`BinkpError.result` carries what moved once the session was
+  established.** A file received whole was confirmed with `M_GOT`, so the
+  remote deleted it; the mailer and listener toss it even when the session
+  then fails. Callers must not drop a failed session's received files.
+- **Settle a spooled file last.** `run_session`'s `keep` writes a file to the
+  inbound spool (`netbbs.inbound_spool`) before `M_GOT`; it goes only once the
+  database holds what it brought, or the held store does. A backup copies the
+  spool *before* it snapshots the database, so a file being tossed meanwhile
+  is in at least one of the two. Never add a step that deletes first.
+- **Numbers and archives from outside** go through
+  `netbbs.digits.bounded_number` and `netbbs.archives.UNREADABLE_ARCHIVE`.
+  That tuple includes `ValueError`, so a parser whose own error is a
+  `ValueError` re-raises it before catching the tuple.
+- **ND/NDA is deliberately not offered** (§6.8): implementing it without
+  binkd to test against risks the mail-losing direction.
+- **TLS pins are learned only after a completed call**, and only into an
+  empty pin (`set_uplink_tls_pin`'s `WHERE uplink_tls_pin = ''`), so a pin
+  the SysOp pasted is never overwritten. The console lets a learned pin go
+  when the uplink's host changes.
+- **asyncio's `start_server` sets `IPV6_V6ONLY` on every IPv6 socket**, so
+  `ftn_listen_host = "::"` would answer IPv6 only. Every address is `host=None`
+  (both families); named addresses are passed as a list.
+
+### FTN points and downlinks (issues #1478, #1479)
+
+- **A linked address's row is tagged at queue time, and only there.**
+  `enqueue_outbound_without_commit` and `queue_file_without_commit` look
+  every destination up (`links.resolve_link_id`) and set `link_id` and
+  route `direct`. Every session selector that is not a link's
+  (`waiting_for_node`, `direct_nodes_waiting`, `count_callable`) must keep
+  `AND link_id IS NULL`: without it a point's mail -- whose boss is this
+  node -- would be handed to whoever calls in claiming this node's net/node,
+  or make the mailer call itself through its own nodelist entry.
+- **A link's mail is read only after its password is proven.** The
+  listener's `outgoing_for` returns a coroutine for a link
+  (`run_session` awaits an awaitable), so nothing of a link's is in memory
+  for a caller that fails the password. `give_held_unproven` never touches
+  link rows.
+- **Forwarding never re-encodes.** `netbbs.ftn.route` edits the packed
+  bytes (the trailing SEEN-BY/PATH run, an appended Via line, inserted
+  INTL/FMPT/TOPT) so a forwarded message keeps its character set and
+  kludges exactly; `decode_message`/`encode_message` would normalise them.
+- **Every fan-out copy shares one SEEN-BY.** `netbbs.ftn.fanout` computes
+  the target set first and writes the same SEEN-BY (old + this node + every
+  downlink and the uplink it goes to, never a point) into every copy; a
+  per-copy SEEN-BY would let two downlinks that also talk to each other
+  exchange the message again. Loop detection reads PATH, not SEEN-BY: an
+  uplink normally puts this node in SEEN-BY before sending.
+- **`ftn_point_waiting` keeps a link's message as received**, not a
+  forwarded form: the fan-out runs at approval time against the links
+  carrying the echo then. Rows written by the first part (already in the
+  uplink form) still fan out correctly, as a point's SEEN-BY/PATH are
+  replaced anyway.
+- **A TIC's sender is the session that brought the TIC**, not its `From`
+  line: for a TIC that waited in the held store it is that held row's
+  `remote_address` (`exchange.settle_pair`). Judging it by the session that
+  brought the *file* would let a link's file pair with an uplink TIC and be
+  checked against the wrong password.
+- **A rescan never reuses a fan-out reference.** The queue's reference is
+  unique per network and kind and sent rows linger for
+  `SENT_RETENTION_DAYS`, so rescans are keyed by the request
+  (`rescan:<request>:<post>><link>`); a fan-out key would silently skip
+  every message the link already got once.
+
+### FTN publishing (issue #1480)
+
+- **A published list's CRC-16 comes from the importer's own code.**
+  `netbbs.ftn.publish` computes the first line's check value with
+  `nodelist.list_crc`, the function `check_crc` verifies received lists
+  with, and the tests import a generated segment through `import_list` with
+  the check required. Change either side and the round-trip test is what
+  catches it.
+- **A net's segment has no Zone line.** `parse_nodelist`/`import_list` take
+  a `zone=` for that; without it a segment starting at `Host` is refused
+  ("a net is listed before any Zone line"), as a received partial list
+  always was.
+- **A generated file hatched from outside a file area** goes through
+  `hatch.hatch_generated_file`, not `hatch_file`: it is spooled under a
+  random prefix (`ABCD1234-POINTS.Z96`, sent as `POINTS.Z96`) so a second
+  edition queued the same day never overwrites one still waiting, its rows
+  use reference kind `publish` (paired with the TIC like `hatch`), and it
+  is not recorded in `ftn_hatches`, whose `file_id` is a file area entry's.
+
+### QWKnet: one queue, one cursor per destination (issues #1481, #1482)
+
+- **Every visible post on a mapped board gets one `qwknet_outbound` row,
+  and destinations only move cursors over it.** The hub has `uplink_seq`,
+  each node `sent_seq`. A new hook site that makes a post visible (a new
+  posting path, an approval path) must call `queue_post_if_qwknet` beside
+  `export_post_if_ftn`, or the post never leaves. The row records where the
+  post came from (`source_node_id`, `from_uplink`), and that is what keeps
+  a post from going back to its source; the route check is the second line.
+- **A cursor moves only on the far end's word.** The uplink cursor moves
+  when the hub accepted the upload (`on_uploaded`), a node's when it
+  confirmed the exact size of the packet it was served
+  (`confirm_node_packet`). Until then the node's built packet is kept in
+  `qwknet_nodes.pending_packet` and served byte for byte again, which is
+  what makes qnet-http's size confirmation meaningful. Changing a node's
+  conferences drops the pending packet so it is rebuilt.
+- **Routes are stored nearest first, without this node.** A tossed message
+  stores `source/SenderNetAddr...`; it leaves with that whole string as
+  `SenderNetAddr`, and the receiver prefixes its own source. That is
+  Synchronet's convention: getting the direction wrong breaks loop
+  detection on every system downstream.
+
 ### Read cursors and follows (issue #56)
 
 A per-user read cursor is a position marker `(user_id, object_type,
@@ -1913,6 +2102,16 @@ messages sent to stderr measure stderr rather than stdout. Bundled doors remain
 standalone but apply the same ANSI-aware bound in their local
 `out_line`/`out_prompt` boundary, including combining-mark width and reapplying
 active content styling after colored borders on wrapped box continuations.
+
+Text that is still being typed is the exception to consuming whitespace at
+wrap points. The fullscreen prose editor and the break-in chat's typing line
+wrap with `netbbs.rendering.prose_buffer.soft_wrap`, whose rows are exact,
+back-to-back slices of the text: a cursor is placed by measuring the row, so a
+row that dropped or squeezed whitespace (`wrap_to_width`) left the cursor
+behind every typed space until the next letter arrived. The single whitespace
+character after a word ending at the edge hangs past it undrawn, so a
+continuation does not start with a blank; further whitespace shows. Keep
+`wrap_to_width` for finished text.
 
 Shared semantic roles (`LABEL_COLOR`, `VALUE_COLOR`, `METADATA_COLOR`,
 `SUCCESS_COLOR`, and `ERROR_COLOR`) are the presentation contract for mature
@@ -2182,7 +2381,9 @@ against the *whole* terminal height, as though nothing were drawn above it. On
 a screen that leads with a panel, the described form then pushes the panel's
 own top row off the terminal. Measure the described grid against the rows the
 panel left, and fall back to the packed action bar when it does not fit --
-descriptions are a nicety, seeing the screen is the point.
+descriptions are a nicety, seeing the screen is the point. `fit_menu` does the
+same for a menu with sections (the main menu, the console landing); a row added
+to one of those screens has to be added to its `used_rows` too.
 
 Two rendering details that are easy to get wrong again: a table's flexible
 column *wraps* under itself rather than being cut (the terminal-text rule is
@@ -2451,6 +2652,14 @@ may call persistence, and fullscreen-editor save output enters this identical
 state. A fullscreen cancel while revising a body means "keep the reviewed body
 unchanged"; cancellation of the overall composition remains a review action.
 
+A composition with a review step passes the editors `keep_draft=True` and
+owns the draft from then on (issue #1624): it calls `forget_draft` after the
+commit or a discard, and nowhere else. Reopening the editor on a reviewed
+text goes through `draft_storage.draft_under_review`, because an editor
+cancelled there deletes the file while review still holds the text. Without
+`keep_draft` the editors delete the draft on finishing, which is right only
+where the caller stores the text at once (bio, signature, file descriptions).
+
 ### Confirmation and visual interaction primitives
 
 `read_key()` deliberately swallows CR/LF and must keep doing so for ordinary
@@ -2463,6 +2672,22 @@ interactive transport performs one bounded, pushback-safe lookahead to absorb
 a habitual trailing Enter (``y`` plus Enter) without losing non-Enter input or
 letting the leftover line ending select the next prompt. Keep typed-name
 destructive confirmations separate and stronger.
+
+The input guards (the typed-word guard, #840, and the picker's Enter guard,
+#1546) are deadlines stored on the session, checked as each byte is read in
+`char_input._read_byte` and the web's `_read_item`. Nothing waits for them, so
+they never delay input. Door input reads through the same layer
+(`char_input.read_guarded_byte`, from `DoorTerminal.read_byte`): pushback
+first, then the guards, and nothing else, with no line editing, escapes or
+decoding. Without it, a byte a peek had pushed back sat through the whole door
+and surfaced at the prompt after it, and the Enter after a door-list choice
+was the door's first key. Door reads cannot peek, because the web's door mode
+has no timed read. So a guard that drops a CR leaves a short tail guard for
+the LF or NUL behind it. A door launch can outlast the Enter guard's window
+(a service start, a spawn, an rlogin handshake), so `run_door` restarts a
+still-armed guard (`refresh_enter_guard`) just before the relay's first read,
+and never arms one that isn't. Zmodem reads `Session.read_byte` directly and must
+stay off this path.
 
 Current `main` already field-colors every ordinary `pick_item` row, so caller
 and SysOp Who screens share selector/reference/name/metadata roles by
@@ -2627,9 +2852,20 @@ session. Consequences for every screen below the main menu:
 - Cleanup in `finally` must leave the terminal usable for the next screen.
   Chat already resets its scroll region and pinned-notice hook there. A
   disconnect never needed this, because nothing was drawn afterwards.
-- Only the main menu arms the unwind, for exactly the span in which it
+- Only the main menu arms the level unwind, for exactly the span in which it
   catches it; the handler itself must not await before the loop is back
   inside its `try`.
+- A visit to a board or file area is a second, inner stop
+  (`netbbs.net.live_access.visiting`, issue #1625): a caller who may no longer
+  be there is cancelled the same way and caught at the end of the visit. Each
+  stop absorbs only its own cancellation, counted with `Task.uncancel()`, so a
+  level unwind or a disconnect that arrives as well goes on past it. A session
+  is never cancelled twice for two visits, one inside the other: the pending
+  one is moved to the outer. A channel is a visit too, but leaves through its
+  `ChatHub` queue.
+- A console action that can shut callers out calls `recheck_visits` once it is
+  stored. Everything saved or done on an `admin_ui.edit_resource_draft` screen
+  already does; a new screen outside it has to.
 
 Ancillary background tasks use an explicit policy. A cosmetic task may
 gracefully degrade after logging its exception, but its failure must never
@@ -4303,7 +4539,7 @@ because `Identity.sign()` returns detached bytes while
 never registered raises `sqlite3.IntegrityError` rather than returning "not
 accepted". Every remote gate reaches that recompute
 (`remote_meets_age`, `remote_meets_name_requirement`,
-`format_remote_name_for_resource`), and the overwhelmingly common input to all
+`remote_verified_name_to_freeze`), and the overwhelmingly common input to all
 three is an author with no attestation at all, so
 `get_remote_attestation_state` answers an unregistered subject directly with
 `unknown_link_identity` and writes nothing. Nothing hit this while the three
@@ -4531,7 +4767,15 @@ so a door's own files there are counted in the manifest and left alone rather
 than captured.
 
 This ordering can leave harmless unreferenced blobs, but must not leave a
-restored database referring to blobs absent from the backup.
+restored database referring to blobs absent from the backup. Content lost on the
+node's own disk, or deleted while the backup runs, still can (issue #1620,
+design doc §13.4): ask the live database first and the disk second, because an
+entry that is still listed had its content before it had its row.
+
+Open a database inside a backup only through `_open_snapshot`. A snapshot keeps
+the live file's WAL mode, and even a `mode=ro` connection to a WAL database
+creates `-wal` and `-shm` beside it and can't remove them. `immutable=1`
+prevents that, and must never be used on a live database.
 
 Restoration resumes the same node identity. Running the old and restored
 instances simultaneously is unsupported and can produce two active instances
@@ -4919,7 +5163,12 @@ Invariants that are easy to break:
 - **Between install and restart, the old process runs over new files.**
   Anything imported for the first time in that window is the new code. The
   restart shutdown follows the install immediately for that reason.
-- **pip, the version check and the record are one uncancellable unit.**
+- **The configuration check runs old code against the new version.**
+  `update_apply.config_check_command` calls `netbbs.net.nodeconfig.load_config`
+  and `ConfigError` in the version just installed. Every later release must keep
+  both names and `load_config(argv)`, or console updates to it stop before the
+  restart.
+- **pip, the version and configuration checks and the record are one uncancellable unit.**
   `_run_to_completion` keeps them running when the SysOp's session is
   cancelled (Who, a shutdown's `disconnect_all`), because pip killed
   mid-replacement, or a missing record after it, leaves a changed
@@ -5401,6 +5650,16 @@ This is especially important for:
 - protocol ordering and deduplication;
 - security rendering boundaries.
 
+**A refusal test names the reason (issue #1638).** A request usually meets
+several checks, and a bare `pytest.raises(LinkProtocolError)` passes whichever
+of them speaks first. Several tests passed only because their request was
+too old, came from a stranger, was signed with the wrong key or had the wrong
+protocol version, and the check in their name could be deleted unnoticed. Give
+`match=`, or compare the status and `reason_code`. Make everything else about
+the request valid, and show that the same request passes without the one thing
+under test. Only an error whose wording is the same for every cause by design,
+such as "login failed", has no reason to name.
+
 ### Test the path, not merely the final symptom
 
 Scripted UI tests can keep passing after a signature or menu migration while
@@ -5460,6 +5719,38 @@ skipped count), so a full check is `pytest -n auto` followed by
 `pytest -m timing_sensitive`. Use the marker only for that case. A test that
 merely waits for something should wait for it instead.
 
+**No test may depend on today's date (issue #1635).** Nineteen tests expired
+on one day in December 2026, because each signed something with a fixed
+expiry and handed it to code that reads the real clock. Give such code an
+injected clock, or work the dates out from now; for a minor, use
+`tests/clock_helpers.birthdate_for_age`. `--clock-offset-days N` runs the
+suite with the calendar moved. It moves `datetime` and `time.time()` only:
+- `time.monotonic()` stays real, since timeouts are measured on it;
+- SQLite's `'now'`, file times and child processes keep the real date, so a
+  test that compares one of them with the clock sets it by hand.
+
+**A fresh test database is a copy (issue #1569).** Running every migration
+from nothing cost about 0.3 s per `Database` on an idle Windows host, several
+times that under a parallel run, and the suite opens thousands, one test 103
+of them. `tests/conftest.py` therefore migrates one template per test
+process and gives each brand-new, empty database a copy of it, through
+SQLite's backup API into the already-open connection. Two things still
+migrate for real:
+- an existing file, from its own `user_version`;
+- any run while `MIGRATIONS` is not the shipped list object. That is how
+  upgrade tests build an older schema (`monkeypatch.setattr(database_module,
+  "MIGRATIONS", MIGRATIONS[:n])`), and a test that must run the full list
+  from scratch can pass `list(MIGRATIONS)`.
+
+With the template and work stealing, the full suite went from 30 to 10
+minutes on the twenty-worker development host. The full check is therefore
+`pytest -n auto --dist worksteal`, then `pytest -m timing_sensitive`. The
+flag goes on the command line, not in `addopts`: depending on the xdist
+version, `--dist` without `-n` can stop a plain `pytest` run with a usage
+error (review of #1572).
+Running two suites, or a suite beside an agent's work, roughly doubles either
+figure, so time a change on an otherwise idle machine.
+
 A time limit under test is a race of its own. A door given a one-second wall
 limit, with the test checking it is still running 0.6 s after its first write,
 fails whenever the door takes longer than 0.4 s to start. Leave the limit
@@ -5487,6 +5778,27 @@ it passes until the wall clock overtakes it and then fails on every run
 thereafter, with nothing about the failure pointing at the calendar. Anchor the
 pinned clock to the same real moment the rows were created, or inject the
 creation time too.
+
+A bound in the product can be the timing guess. The bot runtime gave a bot
+five seconds to answer its hello, and that time includes starting the
+interpreter. On a loaded machine a Python start can take far longer (18 s on
+average in the reproduction), so in full runs the bot tests timed out waiting
+for "running", and the log showed only "Bot process failed (TimeoutError)"
+(issue #1454). A bound that has to include a
+process start is generous (`READY_SECONDS`, 30 s), and so is a test's wait for
+it.
+
+On Windows, `os.replace` onto a file another thread has open fails ("Access
+is denied"), whatever share flags the reader used. Bot state is replaced that
+way in the database lane, so a test polling `read_state` from its own thread
+can make the bot's `state.set` fail, and the state it waits for never comes.
+Read a running bot's state through the lane (`bot_state` and
+`eventually_state` in `tests/test_bot_runtime.py`), as the runtime does.
+
+asyncio runs a timer up to one clock tick before its deadline (about 16 ms on
+Windows). Code that tells two deadlines apart by comparing `loop.time()` with
+one of them after a timeout can therefore name the wrong one; BinkP's
+handshake bound records that it shortened the wait instead.
 
 ### Use real boundaries where possible
 
@@ -5801,6 +6113,29 @@ being left for the pair to catch afterwards: the reliable defence is to destroy
 the thing reuse would inherit, and the column match is the backstop for every
 way a row can stop being itself without passing through a delete -- a restore
 from an older backup, or a database edited by hand.
+
+**A row number is not an identity; match the permanent identifier (issue
+#1626).** Posts, files, boards, file areas and channels each have one
+(`post_id`, `file_id`, `board_id`, `area_id`, `channel_id`), made from their
+content and never rewritten. A function handed such an object by a screen
+matches or checks that identifier (`netbbs.row_identity.still_exists`), and a
+write checks it inside its own transaction, since the standalone admin CLI is
+another connection. Letters and Communities have none: they are told apart by
+`(id, created_at)`, with the one-tick limit above. A column that holds a row
+number without a foreign key (`moderator_grants.object_id`,
+`ftn_networks.attach_area_id`, `ftn_attach_waits.mail_id`) must be cleared by
+whatever deletes its target. AUTOINCREMENT was left out: it would mean
+rebuilding tables that are foreign-key parents (see "Table rebuild hazard"),
+and it protects nothing the identifier check does not.
+
+**Who placed a block, ban, mute, membership or grant is nullable (issue
+#1642).** The acting person's `*_by_user_id` is ON DELETE SET NULL, and the
+`*_by_label` beside it is written by the trigger `users_keep_acting_name` in
+the deletion itself, so a rename before it needs no upkeep. Name one through
+`netbbs.auth.users.acting_person_label`. An upsert that sets a new acting
+person must clear the label. A migration that rebuilds `users` has to recreate
+the trigger, and one that rebuilds one of the four tables has to keep the
+columns it writes, or no account can be deleted.
 
 **Testing a redraw-in-place screen: assert against the text *after* the
 triggering keystroke, not `in`/`.index()` over the whole cumulative
@@ -6134,30 +6469,11 @@ same two questions this one already answers: what already-constructed
 objects hold a stale reference to the old identity, and what already-
 established sessions/connections were authenticated using it.
 
-**A caller-facing "resume a saved draft?" prompt must consume (delete) the
-draft file before handing its text to the editor as `initial_text`, or the
-editor's own crash-recovery check double-prompts for the same file.**
-Issue #149's board-entry prompt (`board_flow._offer_saved_draft_if_any`) and
-both editors' pre-existing crash-recovery offer
-(`edit_line_body`/`edit_prose`'s own `draft_path.exists()` check, via
-`netbbs.net.draft_storage.offer_draft_recovery`) read the *same* file
-convention (`board_flow._post_draft_path`) for two genuinely different
-purposes -- proactively announcing an intentional `/exit`/"Keep draft &
-exit" the moment the board is entered, versus recovering from a connection
-that simply dropped mid-edit. Both fire from the identical trigger
-(`draft_path.exists()`), so if the board-entry prompt's own "[E]dit"
-choice left the file in place while also passing its contents through as
-`initial_text`, the editor it opens into would immediately re-offer
-"a draft was found, resume it?" for the very draft the outer prompt just
-handed over -- a redundant second prompt for the same content. The fix is
-ordering, not a flag: read the file, delete it, *then* call into the
-editor with the loaded text as `initial_text`. This also means the two
-recovery paths never overlap in practice for a `kind="new"` draft --
-whichever one reaches the file first (board entry, if `can_post`, else
-whatever later re-enters the editor) always consumes it -- while a
-`kind="edit"` draft (one specific existing post) has no board-entry
-counterpart at all and is only ever recoverable through the editor's own
-crash-recovery path when that exact post is reopened.
+**A screen that offers a saved draft itself passes the text to the editor with
+`offer_recovery=False`, and leaves the file in place.** The screens' own offers
+and the editors' recovery prompt look at the same file, so without the flag the
+caller is asked twice. Deleting the file first also stops the second question,
+but loses the draft if the line drops before the first keystroke.
 
 **Ctrl-H cannot be given new meaning inside any `read_line()`-editable
 context, only at `read_key()`'s single-keystroke layer -- both send the
